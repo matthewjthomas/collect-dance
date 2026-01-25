@@ -1,0 +1,626 @@
+#!/usr/bin/env python3
+"""
+Sundance Film Festival Collection Sync
+Scrapes IMDB Sundance lists and syncs to Radarr and Plex
+"""
+
+import os
+import sys
+import time
+import logging
+import requests
+import sqlite3
+from bs4 import BeautifulSoup
+from datetime import datetime
+from typing import List, Dict, Optional
+import re
+
+# Configure logging
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s - %(levelname)s - %(message)s'
+)
+logger = logging.getLogger(__name__)
+
+
+class Database:
+    """Handle SQLite database operations"""
+    
+    def __init__(self, db_path: str = "sundance.db"):
+        self.db_path = db_path
+        self.init_db()
+    
+    def init_db(self):
+        """Initialize database schema"""
+        conn = sqlite3.connect(self.db_path)
+        cursor = conn.cursor()
+        
+        # Create movies table
+        cursor.execute('''
+            CREATE TABLE IF NOT EXISTS movies (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                imdb_id TEXT UNIQUE NOT NULL,
+                title TEXT NOT NULL,
+                year INTEGER NOT NULL,
+                category TEXT NOT NULL,
+                festival_year INTEGER NOT NULL,
+                radarr_id INTEGER,
+                added_to_radarr BOOLEAN DEFAULT 0,
+                added_to_plex BOOLEAN DEFAULT 0,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        ''')
+        
+        # Create collections table
+        cursor.execute('''
+            CREATE TABLE IF NOT EXISTS collections (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                festival_year INTEGER NOT NULL,
+                category TEXT NOT NULL,
+                plex_collection_id INTEGER,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                UNIQUE(festival_year, category)
+            )
+        ''')
+        
+        # Create sync_log table
+        cursor.execute('''
+            CREATE TABLE IF NOT EXISTS sync_log (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                sync_date TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                movies_added INTEGER DEFAULT 0,
+                collections_created INTEGER DEFAULT 0,
+                errors TEXT
+            )
+        ''')
+        
+        conn.commit()
+        conn.close()
+        logger.info("Database initialized successfully")
+    
+    def add_movie(self, imdb_id: str, title: str, year: int, category: str, festival_year: int):
+        """Add or update a movie in the database"""
+        conn = sqlite3.connect(self.db_path)
+        cursor = conn.cursor()
+        
+        cursor.execute('''
+            INSERT INTO movies (imdb_id, title, year, category, festival_year, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(imdb_id) DO UPDATE SET
+                title = excluded.title,
+                year = excluded.year,
+                category = excluded.category,
+                festival_year = excluded.festival_year,
+                updated_at = excluded.updated_at
+        ''', (imdb_id, title, year, category, festival_year, datetime.now()))
+        
+        conn.commit()
+        conn.close()
+    
+    def get_movies_not_in_radarr(self) -> List[Dict]:
+        """Get movies not yet added to Radarr"""
+        conn = sqlite3.connect(self.db_path)
+        conn.row_factory = sqlite3.Row
+        cursor = conn.cursor()
+        
+        cursor.execute('''
+            SELECT * FROM movies WHERE added_to_radarr = 0
+        ''')
+        
+        movies = [dict(row) for row in cursor.fetchall()]
+        conn.close()
+        return movies
+    
+    def mark_added_to_radarr(self, imdb_id: str, radarr_id: int):
+        """Mark a movie as added to Radarr"""
+        conn = sqlite3.connect(self.db_path)
+        cursor = conn.cursor()
+        
+        cursor.execute('''
+            UPDATE movies 
+            SET added_to_radarr = 1, radarr_id = ?, updated_at = ?
+            WHERE imdb_id = ?
+        ''', (radarr_id, datetime.now(), imdb_id))
+        
+        conn.commit()
+        conn.close()
+    
+    def get_collections(self) -> List[Dict]:
+        """Get all unique festival_year/category combinations"""
+        conn = sqlite3.connect(self.db_path)
+        conn.row_factory = sqlite3.Row
+        cursor = conn.cursor()
+        
+        cursor.execute('''
+            SELECT DISTINCT festival_year, category
+            FROM movies
+            ORDER BY festival_year DESC, category
+        ''')
+        
+        collections = [dict(row) for row in cursor.fetchall()]
+        conn.close()
+        return collections
+    
+    def get_movies_by_collection(self, festival_year: int, category: str) -> List[Dict]:
+        """Get all movies for a specific collection"""
+        conn = sqlite3.connect(self.db_path)
+        conn.row_factory = sqlite3.Row
+        cursor = conn.cursor()
+        
+        cursor.execute('''
+            SELECT * FROM movies 
+            WHERE festival_year = ? AND category = ?
+        ''', (festival_year, category))
+        
+        movies = [dict(row) for row in cursor.fetchall()]
+        conn.close()
+        return movies
+
+
+class IMDBScraper:
+    """Scrape IMDB Sundance lists"""
+    
+    def __init__(self):
+        self.session = requests.Session()
+        self.session.headers.update({
+            'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36'
+        })
+    
+    def scrape_list(self, list_url: str) -> tuple[str, int, List[Dict]]:
+        """
+        Scrape an IMDB list and return category, festival year, and movies
+        Returns: (category, festival_year, movies)
+        """
+        logger.info(f"Scraping IMDB list: {list_url}")
+        
+        try:
+            response = self.session.get(list_url)
+            response.raise_for_status()
+            soup = BeautifulSoup(response.text, 'html.parser')
+            
+            # Extract list title to determine category and year
+            list_title = soup.find('h1', class_='ipc-title__text')
+            if not list_title:
+                list_title = soup.find('h1')
+            
+            title_text = list_title.get_text() if list_title else ""
+            logger.info(f"List title: {title_text}")
+            
+            # Extract year and category from title
+            festival_year = self._extract_year_from_title(title_text, list_url)
+            category = self._extract_category_from_title(title_text)
+            
+            # Find all movie items
+            movies = []
+            movie_items = soup.find_all('div', class_='ipc-metadata-list-summary-item__c')
+            
+            if not movie_items:
+                # Try alternative selectors
+                movie_items = soup.find_all('div', class_='lister-item')
+            
+            for item in movie_items:
+                movie = self._extract_movie_from_item(item)
+                if movie:
+                    movies.append(movie)
+            
+            logger.info(f"Found {len(movies)} movies in list")
+            return category, festival_year, movies
+            
+        except Exception as e:
+            logger.error(f"Error scraping list {list_url}: {str(e)}")
+            return "Unknown", datetime.now().year, []
+    
+    def _extract_year_from_title(self, title: str, url: str) -> int:
+        """Extract year from title or URL"""
+        # Try to find 4-digit year in title
+        year_match = re.search(r'20\d{2}', title)
+        if year_match:
+            return int(year_match.group())
+        
+        # Try to extract from URL (e.g., ls4152098384 -> 2026)
+        # The user's example suggests year might be encoded in list ID
+        url_match = re.search(r'ls(\d)(\d{3})', url)
+        if url_match:
+            # Heuristic: if first digit is 4, it might be 2024-2029
+            first_digit = int(url_match.group(1))
+            if first_digit >= 4:
+                return 2020 + first_digit
+        
+        return datetime.now().year
+    
+    def _extract_category_from_title(self, title: str) -> str:
+        """Extract category from title"""
+        title_lower = title.lower()
+        
+        # Common Sundance categories
+        if 'documentary' in title_lower or 'doc' in title_lower:
+            return 'Documentary'
+        elif 'premiere' in title_lower or 'premières' in title_lower:
+            return 'Premieres'
+        elif 'midnight' in title_lower:
+            return 'Midnight'
+        elif 'next' in title_lower:
+            return 'NEXT'
+        elif 'short' in title_lower:
+            return 'Shorts'
+        elif 'competition' in title_lower:
+            return 'Competition'
+        elif 'dramatic' in title_lower:
+            return 'Dramatic'
+        else:
+            return 'General'
+    
+    def _extract_movie_from_item(self, item) -> Optional[Dict]:
+        """Extract movie information from a list item"""
+        try:
+            # Find title and IMDB ID
+            title_elem = item.find('a', class_='ipc-title-link-wrapper')
+            if not title_elem:
+                title_elem = item.find('a', href=re.compile(r'/title/tt\d+'))
+            
+            if not title_elem:
+                return None
+            
+            title = title_elem.get_text().strip()
+            # Remove numbering from title (e.g., "1. Movie Name" -> "Movie Name")
+            title = re.sub(r'^\d+\.\s*', '', title)
+            
+            href = title_elem.get('href', '')
+            imdb_id_match = re.search(r'tt\d+', href)
+            if not imdb_id_match:
+                return None
+            
+            imdb_id = imdb_id_match.group()
+            
+            # Extract year
+            year_elem = item.find('span', class_='ipc-metadata-list-summary-item__li')
+            year = None
+            if year_elem:
+                year_text = year_elem.get_text()
+                year_match = re.search(r'(\d{4})', year_text)
+                if year_match:
+                    year = int(year_match.group(1))
+            
+            if not year:
+                # Default to current year if not found
+                year = datetime.now().year
+            
+            return {
+                'imdb_id': imdb_id,
+                'title': title,
+                'year': year
+            }
+            
+        except Exception as e:
+            logger.error(f"Error extracting movie from item: {str(e)}")
+            return None
+
+
+class RadarrAPI:
+    """Interface with Radarr API"""
+    
+    def __init__(self, url: str, api_key: str):
+        self.url = url.rstrip('/')
+        self.api_key = api_key
+        self.session = requests.Session()
+        self.session.headers.update({
+            'X-Api-Key': api_key,
+            'Content-Type': 'application/json'
+        })
+    
+    def search_movie(self, imdb_id: str) -> Optional[Dict]:
+        """Search for a movie by IMDB ID"""
+        try:
+            response = self.session.get(
+                f'{self.url}/api/v3/movie/lookup/imdb',
+                params={'imdbId': imdb_id}
+            )
+            response.raise_for_status()
+            return response.json()
+        except Exception as e:
+            logger.error(f"Error searching for movie {imdb_id}: {str(e)}")
+            return None
+    
+    def add_movie(self, movie_data: Dict, root_folder: str, quality_profile_id: int = 1) -> Optional[Dict]:
+        """Add a movie to Radarr"""
+        try:
+            # Add required fields
+            movie_data['qualityProfileId'] = quality_profile_id
+            movie_data['rootFolderPath'] = root_folder
+            movie_data['monitored'] = True
+            movie_data['addOptions'] = {
+                'searchForMovie': True
+            }
+            
+            response = self.session.post(
+                f'{self.url}/api/v3/movie',
+                json=movie_data
+            )
+            
+            if response.status_code == 400:
+                # Movie might already exist
+                error = response.json()
+                if 'already' in str(error).lower():
+                    logger.info(f"Movie {movie_data.get('title')} already exists in Radarr")
+                    return movie_data
+                else:
+                    logger.error(f"Error adding movie: {error}")
+                    return None
+            
+            response.raise_for_status()
+            return response.json()
+            
+        except Exception as e:
+            logger.error(f"Error adding movie to Radarr: {str(e)}")
+            return None
+    
+    def get_root_folders(self) -> List[Dict]:
+        """Get available root folders"""
+        try:
+            response = self.session.get(f'{self.url}/api/v3/rootfolder')
+            response.raise_for_status()
+            return response.json()
+        except Exception as e:
+            logger.error(f"Error getting root folders: {str(e)}")
+            return []
+
+
+class PlexAPI:
+    """Interface with Plex API"""
+    
+    def __init__(self, url: str, token: str):
+        self.url = url.rstrip('/')
+        self.token = token
+        self.session = requests.Session()
+        self.session.headers.update({
+            'X-Plex-Token': token,
+            'Accept': 'application/json'
+        })
+    
+    def get_library_sections(self) -> List[Dict]:
+        """Get all library sections"""
+        try:
+            response = self.session.get(f'{self.url}/library/sections')
+            response.raise_for_status()
+            data = response.json()
+            return data.get('MediaContainer', {}).get('Directory', [])
+        except Exception as e:
+            logger.error(f"Error getting library sections: {str(e)}")
+            return []
+    
+    def find_movie_library(self) -> Optional[str]:
+        """Find the movie library section"""
+        sections = self.get_library_sections()
+        for section in sections:
+            if section.get('type') == 'movie':
+                return section.get('key')
+        return None
+    
+    def search_movie(self, imdb_id: str, library_key: str) -> Optional[Dict]:
+        """Search for a movie by IMDB ID in Plex"""
+        try:
+            response = self.session.get(
+                f'{self.url}/library/sections/{library_key}/all',
+                params={'guid': f'imdb://{imdb_id}'}
+            )
+            response.raise_for_status()
+            data = response.json()
+            metadata = data.get('MediaContainer', {}).get('Metadata', [])
+            return metadata[0] if metadata else None
+        except Exception as e:
+            logger.error(f"Error searching for movie {imdb_id} in Plex: {str(e)}")
+            return None
+    
+    def create_collection(self, library_key: str, collection_name: str, movie_keys: List[str]) -> bool:
+        """Create or update a collection in Plex"""
+        try:
+            # First, check if collection exists
+            response = self.session.get(
+                f'{self.url}/library/sections/{library_key}/collections',
+                params={'title': collection_name}
+            )
+            
+            if response.ok:
+                data = response.json()
+                collections = data.get('MediaContainer', {}).get('Metadata', [])
+                if collections:
+                    collection_key = collections[0].get('ratingKey')
+                    logger.info(f"Collection '{collection_name}' already exists, updating...")
+                    return self._add_to_collection(collection_key, movie_keys)
+            
+            # Create new collection
+            if not movie_keys:
+                logger.warning(f"No movies to add to collection '{collection_name}'")
+                return False
+            
+            # Add first movie and create collection
+            first_movie_key = movie_keys[0]
+            response = self.session.post(
+                f'{self.url}/library/metadata/{first_movie_key}/collections',
+                params={'title': collection_name}
+            )
+            response.raise_for_status()
+            
+            # Find the newly created collection
+            response = self.session.get(
+                f'{self.url}/library/sections/{library_key}/collections',
+                params={'title': collection_name}
+            )
+            data = response.json()
+            collections = data.get('MediaContainer', {}).get('Metadata', [])
+            
+            if collections:
+                collection_key = collections[0].get('ratingKey')
+                # Add remaining movies
+                for movie_key in movie_keys[1:]:
+                    self._add_to_collection(collection_key, [movie_key])
+                
+                logger.info(f"Created collection '{collection_name}' with {len(movie_keys)} movies")
+                return True
+            
+            return False
+            
+        except Exception as e:
+            logger.error(f"Error creating collection '{collection_name}': {str(e)}")
+            return False
+    
+    def _add_to_collection(self, collection_key: str, movie_keys: List[str]) -> bool:
+        """Add movies to an existing collection"""
+        try:
+            for movie_key in movie_keys:
+                response = self.session.put(
+                    f'{self.url}/library/collections/{collection_key}/items',
+                    params={'uri': f'server://library/metadata/{movie_key}'}
+                )
+                if not response.ok:
+                    logger.warning(f"Failed to add movie {movie_key} to collection")
+            return True
+        except Exception as e:
+            logger.error(f"Error adding to collection: {str(e)}")
+            return False
+
+
+class SundanceSync:
+    """Main application orchestrator"""
+    
+    def __init__(self):
+        self.db = Database()
+        self.scraper = IMDBScraper()
+        
+        # Initialize Radarr
+        radarr_url = os.getenv('RADARR_URL')
+        radarr_api_key = os.getenv('RADARR_API_KEY')
+        self.radarr = RadarrAPI(radarr_url, radarr_api_key) if radarr_url and radarr_api_key else None
+        
+        # Initialize Plex
+        plex_url = os.getenv('PLEX_URL')
+        plex_token = os.getenv('PLEX_TOKEN')
+        self.plex = PlexAPI(plex_url, plex_token) if plex_url and plex_token else None
+        
+        # Get configuration
+        self.imdb_lists = os.getenv('IMDB_LISTS', '').split(',')
+        self.radarr_root_folder = os.getenv('RADARR_ROOT_FOLDER', '/movies')
+        self.radarr_quality_profile = int(os.getenv('RADARR_QUALITY_PROFILE_ID', '1'))
+    
+    def run(self):
+        """Run the sync process"""
+        logger.info("Starting Sundance sync process...")
+        
+        if not self.imdb_lists or not self.imdb_lists[0]:
+            logger.error("No IMDB lists configured. Set IMDB_LISTS environment variable.")
+            return
+        
+        # Step 1: Scrape IMDB lists
+        logger.info("Step 1: Scraping IMDB lists...")
+        for list_url in self.imdb_lists:
+            list_url = list_url.strip()
+            if not list_url:
+                continue
+            
+            category, festival_year, movies = self.scraper.scrape_list(list_url)
+            
+            for movie in movies:
+                self.db.add_movie(
+                    imdb_id=movie['imdb_id'],
+                    title=movie['title'],
+                    year=movie['year'],
+                    category=category,
+                    festival_year=festival_year
+                )
+            
+            logger.info(f"Added {len(movies)} movies from {category} {festival_year}")
+            time.sleep(2)  # Be nice to IMDB
+        
+        # Step 2: Add movies to Radarr
+        if self.radarr:
+            logger.info("Step 2: Adding movies to Radarr...")
+            movies_to_add = self.db.get_movies_not_in_radarr()
+            
+            for movie in movies_to_add:
+                movie_data = self.radarr.search_movie(movie['imdb_id'])
+                if movie_data:
+                    result = self.radarr.add_movie(
+                        movie_data,
+                        self.radarr_root_folder,
+                        self.radarr_quality_profile
+                    )
+                    if result:
+                        radarr_id = result.get('id', 0)
+                        self.db.mark_added_to_radarr(movie['imdb_id'], radarr_id)
+                        logger.info(f"Added '{movie['title']}' to Radarr")
+                    time.sleep(1)  # Rate limiting
+                else:
+                    logger.warning(f"Could not find movie data for {movie['imdb_id']}")
+        else:
+            logger.warning("Radarr not configured, skipping movie additions")
+        
+        # Step 3: Create Plex collections
+        if self.plex:
+            logger.info("Step 3: Creating Plex collections...")
+            library_key = self.plex.find_movie_library()
+            
+            if library_key:
+                collections = self.db.get_collections()
+                
+                for collection in collections:
+                    festival_year = collection['festival_year']
+                    category = collection['category']
+                    collection_name = f"Sundance {festival_year} - {category}"
+                    
+                    # Get movies in this collection
+                    movies = self.db.get_movies_by_collection(festival_year, category)
+                    
+                    # Find Plex rating keys for these movies
+                    plex_keys = []
+                    for movie in movies:
+                        plex_movie = self.plex.search_movie(movie['imdb_id'], library_key)
+                        if plex_movie:
+                            plex_keys.append(plex_movie.get('ratingKey'))
+                        time.sleep(0.5)
+                    
+                    if plex_keys:
+                        self.plex.create_collection(library_key, collection_name, plex_keys)
+                        logger.info(f"Created collection '{collection_name}' with {len(plex_keys)} movies")
+                    else:
+                        logger.warning(f"No movies found in Plex for collection '{collection_name}'")
+            else:
+                logger.error("Could not find movie library in Plex")
+        else:
+            logger.warning("Plex not configured, skipping collection creation")
+        
+        logger.info("Sync process completed!")
+
+
+def main():
+    """Main entry point"""
+    logger.info("Sundance Collection Sync starting...")
+    
+    # Validate environment variables
+    required_vars = ['IMDB_LISTS']
+    missing_vars = [var for var in required_vars if not os.getenv(var)]
+    
+    if missing_vars:
+        logger.error(f"Missing required environment variables: {', '.join(missing_vars)}")
+        sys.exit(1)
+    
+    # Optional but recommended variables
+    if not os.getenv('RADARR_URL'):
+        logger.warning("RADARR_URL not set, will skip Radarr sync")
+    if not os.getenv('RADARR_API_KEY'):
+        logger.warning("RADARR_API_KEY not set, will skip Radarr sync")
+    if not os.getenv('PLEX_URL'):
+        logger.warning("PLEX_URL not set, will skip Plex collection creation")
+    if not os.getenv('PLEX_TOKEN'):
+        logger.warning("PLEX_TOKEN not set, will skip Plex collection creation")
+    
+    try:
+        sync = SundanceSync()
+        sync.run()
+    except Exception as e:
+        logger.error(f"Fatal error: {str(e)}", exc_info=True)
+        sys.exit(1)
+
+
+if __name__ == '__main__':
+    main()

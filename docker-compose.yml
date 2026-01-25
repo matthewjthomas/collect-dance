@@ -1,0 +1,37 @@
+version: '3.8'
+
+services:
+  sundance-sync:
+    build: .
+    container_name: sundance-sync
+    environment:
+      # Required: Comma-separated list of IMDB Sundance list URLs
+      - IMDB_LISTS=https://www.imdb.com/list/ls4152098384/
+      
+      # Radarr Configuration (optional but recommended)
+      - RADARR_URL=http://radarr:7878
+      - RADARR_API_KEY=your_radarr_api_key_here
+      - RADARR_ROOT_FOLDER=/movies
+      - RADARR_QUALITY_PROFILE_ID=1
+      
+      # Plex Configuration (optional but recommended)
+      - PLEX_URL=http://plex:32400
+      - PLEX_TOKEN=your_plex_token_here
+      
+      # Database location
+      - DB_PATH=/data/sundance.db
+    
+    volumes:
+      # Persist database between runs
+      - ./data:/data
+    
+    restart: unless-stopped
+    
+    # Optional: Run on a schedule using cron or external scheduler
+    # For one-time run, remove restart policy and use: docker-compose up
+    # For scheduled runs, consider using a cron job or tools like Ofelia
+
+networks:
+  default:
+    name: media-network
+    external: true

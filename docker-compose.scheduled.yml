@@ -1,0 +1,41 @@
+# Add this to your docker-compose.yml if you want scheduled runs
+# Requires Ofelia (https://github.com/mcuadros/ofelia) or similar scheduler
+
+version: '3.8'
+
+services:
+  sundance-sync:
+    build: .
+    container_name: sundance-sync
+    environment:
+      - IMDB_LISTS=https://www.imdb.com/list/ls4152098384/
+      - RADARR_URL=http://radarr:7878
+      - RADARR_API_KEY=your_radarr_api_key_here
+      - RADARR_ROOT_FOLDER=/movies
+      - RADARR_QUALITY_PROFILE_ID=1
+      - PLEX_URL=http://plex:32400
+      - PLEX_TOKEN=your_plex_token_here
+      - DB_PATH=/data/sundance.db
+    volumes:
+      - ./data:/data
+    labels:
+      ofelia.enabled: "true"
+      ofelia.job-exec.sundance-sync.schedule: "@daily"  # Run daily at midnight
+      ofelia.job-exec.sundance-sync.command: "python main.py"
+    restart: "no"
+
+  # Ofelia scheduler
+  ofelia:
+    image: mcuadros/ofelia:latest
+    container_name: ofelia-scheduler
+    depends_on:
+      - sundance-sync
+    command: daemon --docker
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    restart: unless-stopped
+
+networks:
+  default:
+    name: media-network
+    external: true
