@@ -10,6 +10,7 @@ import time
 import logging
 import requests
 import sqlite3
+import schedule
 from bs4 import BeautifulSoup
 from datetime import datetime
 from typing import List, Dict, Optional
@@ -602,6 +603,15 @@ class SundanceSync:
         logger.info("Sync process completed!")
 
 
+def run_sync():
+    """Execute the sync process"""
+    try:
+        sync = SundanceSync()
+        sync.run()
+    except Exception as e:
+        logger.error(f"Error during sync: {str(e)}", exc_info=True)
+
+
 def main():
     """Main entry point"""
     logger.info("Sundance Collection Sync starting...")
@@ -624,12 +634,33 @@ def main():
     if not os.getenv('PLEX_TOKEN'):
         logger.warning("PLEX_TOKEN not set, will skip Plex collection creation")
     
-    try:
-        sync = SundanceSync()
-        sync.run()
-    except Exception as e:
-        logger.error(f"Fatal error: {str(e)}", exc_info=True)
-        sys.exit(1)
+    # Get scheduling configuration
+    run_once = os.getenv('RUN_ONCE', 'false').lower() == 'true'
+    sync_time = os.getenv('SYNC_TIME', '03:00')  # Default to 3 AM
+    run_on_startup = os.getenv('RUN_ON_STARTUP', 'true').lower() == 'true'
+    
+    if run_once:
+        # Run once and exit (for manual runs or external scheduling)
+        logger.info("Running in one-time mode")
+        run_sync()
+    else:
+        # Continuous mode with scheduling
+        logger.info(f"Running in continuous mode, scheduled for {sync_time} daily")
+        
+        # Schedule the sync
+        schedule.every().day.at(sync_time).do(run_sync)
+        
+        # Optionally run immediately on startup
+        if run_on_startup:
+            logger.info("Running initial sync on startup...")
+            run_sync()
+        
+        logger.info(f"Next sync scheduled for {sync_time}. Container will stay running...")
+        
+        # Keep the container running and check for scheduled tasks
+        while True:
+            schedule.run_pending()
+            time.sleep(60)  # Check every minute
 
 
 if __name__ == '__main__':

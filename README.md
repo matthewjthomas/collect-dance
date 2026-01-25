@@ -9,6 +9,7 @@ Docker container that automatically syncs Sundance Film Festival movies from IMD
 - 📥 Automatically adds movies to Radarr
 - 📚 Creates Plex collections organized by year and category (e.g., "Sundance 2026 - Documentary")
 - 🔄 Tracks sync status to avoid duplicates
+- ⏰ Built-in scheduler - runs continuously with configurable sync time
 - 🐳 Fully containerized with Docker
 
 ## Quick Start
@@ -48,11 +49,11 @@ services:
 # Build the container
 docker-compose build
 
-# Run once
-docker-compose up
-
-# Or run in background
+# Run in background (container stays running, syncs daily at 3 AM)
 docker-compose up -d
+
+# View logs
+docker-compose logs -f sundance-sync
 ```
 
 ## Configuration
@@ -75,6 +76,12 @@ docker-compose up -d
 
 - **`PLEX_URL`**: Your Plex server URL (e.g., `http://plex:32400`)
 - **`PLEX_TOKEN`**: Your Plex authentication token
+
+#### Optional - Scheduling
+
+- `RUN_ONCE`: Set to `true` to run once and exit (default: `false` - runs continuously)
+- `SYNC_TIME`: Time to run daily sync in 24-hour format (default: `03:00` for 3 AM)
+- `RUN_ON_STARTUP`: Run sync immediately when container starts (default: `true`)
 
 ### Getting Your Plex Token
 
@@ -124,38 +131,41 @@ Collections are automatically named based on the list content:
 
 ## Scheduling
 
-### Option 1: Cron Job
+By default, the container runs continuously and syncs **daily at 3 AM**. The container stays up and automatically runs the sync at the configured time.
 
-Add to your crontab:
+### Changing the Sync Time
+
+Set the `SYNC_TIME` environment variable in your docker-compose.yml:
+
+```yaml
+environment:
+  - SYNC_TIME=02:30  # Run at 2:30 AM
+  # or
+  - SYNC_TIME=14:00  # Run at 2:00 PM
+```
+
+### Run Once and Exit
+
+For manual runs or if you prefer external scheduling (cron):
+
+```yaml
+environment:
+  - RUN_ONCE=true
+```
+
+Or from command line:
 ```bash
-# Run daily at 3 AM
-0 3 * * * cd /path/to/collect-dance && docker-compose up
+docker-compose run -e RUN_ONCE=true sundance-sync
 ```
 
-### Option 2: Systemd Timer (Linux)
+### Disable Startup Run
 
-Create `/etc/systemd/system/sundance-sync.timer`:
-```ini
-[Unit]
-Description=Sundance Collection Sync Timer
+By default, the sync runs immediately when the container starts, then waits for the scheduled time. To disable this:
 
-[Timer]
-OnCalendar=daily
-Persistent=true
-
-[Install]
-WantedBy=timers.target
+```yaml
+environment:
+  - RUN_ON_STARTUP=false
 ```
-
-### Option 3: Scheduled Docker Compose
-
-Use the included `docker-compose.scheduled.yml` with Ofelia scheduler:
-
-```bash
-docker-compose -f docker-compose.scheduled.yml up -d
-```
-
-This runs the sync automatically every day at midnight.
 
 ## Database Schema
 
@@ -219,6 +229,7 @@ export RADARR_URL="http://localhost:7878"
 export RADARR_API_KEY="your_key"
 export PLEX_URL="http://localhost:32400"
 export PLEX_TOKEN="your_token"
+export RUN_ONCE=true  # For development, run once
 
 # Run
 python main.py

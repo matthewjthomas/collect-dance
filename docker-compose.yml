@@ -20,6 +20,11 @@ services:
       
       # Database location
       - DB_PATH=/data/sundance.db
+      
+      # Scheduling Configuration
+      # - RUN_ONCE=false  # Set to true to run once and exit
+      # - SYNC_TIME=03:00  # Time to run daily sync (24-hour format, default: 03:00)
+      # - RUN_ON_STARTUP=true  # Run sync immediately when container starts
     
     volumes:
       # Persist database between runs
