@@ -34,8 +34,8 @@ services:
       # Radarr settings
       - RADARR_URL=http://your-radarr-url:7878
       - RADARR_API_KEY=your_radarr_api_key
-      - RADARR_ROOT_FOLDER=/movies
-      - RADARR_QUALITY_PROFILE_ID=1
+      # - RADARR_ROOT_FOLDER=/movies  # Optional, defaults to /movies
+      # - RADARR_QUALITY_PROFILE_ID=1  # Optional, defaults to 1
       
       # Plex settings
       - PLEX_URL=http://your-plex-url:32400
@@ -68,8 +68,8 @@ docker-compose up -d
 
 - **`RADARR_URL`**: Your Radarr instance URL (e.g., `http://radarr:7878`)
 - **`RADARR_API_KEY`**: Your Radarr API key (found in Settings → General)
-- **`RADARR_ROOT_FOLDER`**: Root folder path in Radarr (default: `/movies`)
-- **`RADARR_QUALITY_PROFILE_ID`**: Quality profile ID to use (default: `1`)
+- `RADARR_ROOT_FOLDER`: Root folder path in Radarr (optional, defaults to `/movies`)
+- `RADARR_QUALITY_PROFILE_ID`: Quality profile ID to use (optional, defaults to `1`)
 
 #### Optional - Plex
 
@@ -84,6 +84,21 @@ docker-compose up -d
 4. Look for `X-Plex-Token` in the URL
 
 Or use this URL (while signed in): `https://plex.tv/api/v2/user` and look for the `authToken` field.
+
+### Finding Your Radarr Quality Profile ID
+
+**Option 1: Via Radarr UI**
+1. Go to Radarr → Settings → Profiles
+2. The profiles are listed in order (1, 2, 3, etc.)
+3. First profile = ID 1, Second = ID 2, etc.
+
+**Option 2: Via API**
+```bash
+curl -X GET "http://your-radarr-url:7878/api/v3/qualityprofile" \
+  -H "X-Api-Key: your_radarr_api_key"
+```
+
+The response will show all profiles with their IDs and names.
 
 ### Finding IMDB Lists
 

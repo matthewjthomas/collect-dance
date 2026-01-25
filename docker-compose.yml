@@ -11,8 +11,8 @@ services:
       # Radarr Configuration (optional but recommended)
       - RADARR_URL=http://radarr:7878
       - RADARR_API_KEY=your_radarr_api_key_here
-      - RADARR_ROOT_FOLDER=/movies
-      - RADARR_QUALITY_PROFILE_ID=1
+      # - RADARR_ROOT_FOLDER=/movies  # Optional, defaults to /movies
+      # - RADARR_QUALITY_PROFILE_ID=1  # Optional, defaults to 1
       
       # Plex Configuration (optional but recommended)
       - PLEX_URL=http://plex:32400
