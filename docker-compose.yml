@@ -29,7 +29,8 @@ services:
     volumes:
       # REQUIRED: Mount a local directory to persist database
       # Uncomment and set your path:
-      # - /path/to/your/data:/data # Example - change this path!
+      # - /path/to/your/data:/data
+      - ./data:/data  # Example relative path - change this path!
     
     restart: unless-stopped
     

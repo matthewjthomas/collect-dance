@@ -29,7 +29,7 @@ docker run -d \
   -e RADARR_API_KEY="your_key" \
   -e PLEX_URL="http://plex:32400" \
   -e PLEX_TOKEN="your_token" \
-  ghcr.io/YOUR_USERNAME/collect-dance:latest
+  ghcr.io/matthewjthomas/collect-dance:latest
 ```
 
 **Note:** If the repository is public, the container image will also be public by default. You can make it private in GitHub Package settings.
@@ -315,13 +315,11 @@ Images are automatically built on:
 
 ```bash
 # Pull latest
-docker pull ghcr.io/YOUR_USERNAME/collect-dance:latest
+docker pull ghcr.io/matthewjthomas/collect-dance:latest
 
 # Pull specific version
-docker pull ghcr.io/YOUR_USERNAME/collect-dance:v1.0.0
+docker pull ghcr.io/matthewjthomas/collect-dance:v1.0.0
 ```
-
-Replace `YOUR_USERNAME` with your GitHub username or organization name.
 
 ## License
 
