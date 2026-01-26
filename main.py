@@ -15,6 +15,12 @@ from bs4 import BeautifulSoup
 from datetime import datetime
 from typing import List, Dict, Optional
 import re
+from selenium import webdriver
+from selenium.webdriver.chrome.service import Service
+from selenium.webdriver.chrome.options import Options
+from selenium.webdriver.common.by import By
+from selenium.webdriver.support.ui import WebDriverWait
+from selenium.webdriver.support import expected_conditions as EC
 
 # Configure logging - output to stdout for Docker logs
 logging.basicConfig(
@@ -178,24 +184,65 @@ class IMDBScraper:
         """
         logger.info(f"Scraping IMDB list: {list_url}")
         
+        driver = None
         try:
+            # Setup Chrome options for headless browsing
+            chrome_options = Options()
+            chrome_options.add_argument('--headless')
+            chrome_options.add_argument('--no-sandbox')
+            chrome_options.add_argument('--disable-dev-shm-usage')
+            chrome_options.add_argument('--disable-gpu')
+            chrome_options.add_argument('--window-size=1920,1080')
+            chrome_options.add_argument('user-agent=Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36')
+            
+            # Initialize Chrome driver
+            logger.info("Starting headless Chrome browser...")
+            driver = webdriver.Chrome(options=chrome_options)
+            
+            # Load the page
             base_url = list_url.rstrip('/')
+            driver.get(base_url)
             
-            # Try to use compact view which shows all items without JavaScript
-            # Append view=compact or use the old list format
-            fetch_url = f"{base_url}?view=compact"
+            # Wait for the page to load completely
+            logger.info("Waiting for page content to load...")
+            time.sleep(3)  # Initial wait for JavaScript to start
             
-            # Fetch the page
-            response = self.session.get(fetch_url)
-            response.raise_for_status()
-            soup = BeautifulSoup(response.text, 'html.parser')
+            # Wait for list items to be present
+            try:
+                WebDriverWait(driver, 10).until(
+                    EC.presence_of_element_located((By.CSS_SELECTOR, "li.ipc-metadata-list-summary-item"))
+                )
+            except:
+                logger.warning("Timeout waiting for list items, proceeding anyway...")
+            
+            # Scroll to load all items (in case of lazy loading)
+            logger.info("Scrolling to load all content...")
+            last_height = driver.execute_script("return document.body.scrollHeight")
+            scroll_attempts = 0
+            max_scrolls = 10
+            
+            while scroll_attempts < max_scrolls:
+                # Scroll down
+                driver.execute_script("window.scrollTo(0, document.body.scrollHeight);")
+                time.sleep(2)
+                
+                # Calculate new scroll height
+                new_height = driver.execute_script("return document.body.scrollHeight")
+                if new_height == last_height:
+                    break
+                last_height = new_height
+                scroll_attempts += 1
+            
+            logger.info(f"Completed {scroll_attempts} scroll attempts")
+            
+            # Get the page source and parse with BeautifulSoup
+            page_source = driver.page_source
+            soup = BeautifulSoup(page_source, 'html.parser')
             
             # Extract list title
             list_title = soup.find('h1', class_='ipc-title__text')
             if not list_title:
                 list_title = soup.find('h1')
-            if not list_title:
-                list_title = soup.find('h1', class_='header')
             
             title_text = list_title.get_text() if list_title else ""
             logger.info(f"List title: {title_text}")
@@ -203,44 +250,14 @@ class IMDBScraper:
             festival_year = self._extract_year_from_title(title_text, list_url)
             category = self._extract_category_from_title(title_text)
             
-            # Try multiple selectors for different IMDB layouts
-            # Compact view uses simpler structure
-            movie_items = soup.find_all('div', class_='list-item')
+            # Find all movie items
+            movie_items = soup.find_all('li', class_='ipc-metadata-list-summary-item')
             
             if not movie_items:
-                # Modern IMDB uses li.ipc-metadata-list-summary-item
-                movie_items = soup.find_all('li', class_='ipc-metadata-list-summary-item')
+                # Fallback to other selectors
+                movie_items = soup.find_all('div', class_='list-item')
             
-            if not movie_items:
-                # Try alternative: direct div children
-                movie_items = soup.find_all('div', class_='ipc-metadata-list-summary-item__c')
-            
-            if not movie_items:
-                # Old IMDB layout
-                movie_items = soup.find_all('div', class_='lister-item-content')
-            
-            if not movie_items:
-                # Another old layout variant
-                movie_items = soup.find_all('div', class_='lister-item')
-            
-            logger.info(f"Found {len(movie_items)} items on page with URL: {fetch_url}")
-            
-            # If compact view didn't work, try detail view with explicit page size
-            if len(movie_items) < 50:
-                logger.info("Trying detail view with larger page size...")
-                fetch_url = f"{base_url}?view=detail&sort=list_order,asc&mode=detail"
-                response = self.session.get(fetch_url)
-                response.raise_for_status()
-                soup = BeautifulSoup(response.text, 'html.parser')
-                
-                # Try all selectors again
-                movie_items = soup.find_all('div', class_='list-item') or \
-                             soup.find_all('li', class_='ipc-metadata-list-summary-item') or \
-                             soup.find_all('div', class_='ipc-metadata-list-summary-item__c') or \
-                             soup.find_all('div', class_='lister-item-content') or \
-                             soup.find_all('div', class_='lister-item')
-                
-                logger.info(f"Found {len(movie_items)} items with detail view")
+            logger.info(f"Found {len(movie_items)} items on page")
             
             # Extract movies
             all_movies = []
@@ -251,15 +268,15 @@ class IMDBScraper:
             
             logger.info(f"Successfully extracted {len(all_movies)} movies from list")
             
-            # Log a warning if we only got 25 items (likely JavaScript-limited)
-            if len(all_movies) == 25:
-                logger.warning("Only found 25 movies - IMDB may be limiting results. The page may require JavaScript to load all items.")
-            
             return category, festival_year, all_movies
             
         except Exception as e:
-            logger.error(f"Error scraping list {list_url}: {str(e)}")
+            logger.error(f"Error scraping list {list_url}: {str(e)}", exc_info=True)
             return "Unknown", datetime.now().year, []
+        finally:
+            if driver:
+                driver.quit()
+                logger.info("Browser closed")
     
     def _extract_year_from_title(self, title: str, url: str) -> int:
         """Extract year from title or URL"""
