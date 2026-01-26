@@ -16,10 +16,13 @@ from datetime import datetime
 from typing import List, Dict, Optional
 import re
 
-# Configure logging
+# Configure logging - output to stdout for Docker logs
 logging.basicConfig(
     level=logging.INFO,
-    format='%(asctime)s - %(levelname)s - %(message)s'
+    format='%(asctime)s - %(levelname)s - %(message)s',
+    handlers=[
+        logging.StreamHandler(sys.stdout)
+    ]
 )
 logger = logging.getLogger(__name__)
 

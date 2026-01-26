@@ -27,8 +27,10 @@ services:
       # - RUN_ON_STARTUP=true  # Run sync immediately when container starts
     
     volumes:
-      # Persist database between runs
-      - ./data:/data
+      # REQUIRED: Mount a local directory to persist database
+      # Uncomment and set your path:
+      # - /path/to/your/data:/data
+      - ./data:/data  # Example relative path - change this path!
     
     restart: unless-stopped
     
