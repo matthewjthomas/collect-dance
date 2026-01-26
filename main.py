@@ -179,15 +179,14 @@ class IMDBScraper:
         logger.info(f"Scraping IMDB list: {list_url}")
         
         try:
-            # Ensure URL has proper format for pagination
             base_url = list_url.rstrip('/')
             
-            # First page to get metadata
+            # Fetch the page
             response = self.session.get(base_url)
             response.raise_for_status()
             soup = BeautifulSoup(response.text, 'html.parser')
             
-            # Extract list title to determine category and year
+            # Extract list title
             list_title = soup.find('h1', class_='ipc-title__text')
             if not list_title:
                 list_title = soup.find('h1')
@@ -195,61 +194,35 @@ class IMDBScraper:
             title_text = list_title.get_text() if list_title else ""
             logger.info(f"List title: {title_text}")
             
-            # Extract year and category from title
             festival_year = self._extract_year_from_title(title_text, list_url)
             category = self._extract_category_from_title(title_text)
             
-            # Scrape all pages
-            all_movies = []
-            page = 1
+            # Try multiple selectors for different IMDB layouts
+            # Modern IMDB uses li.ipc-metadata-list-summary-item
+            movie_items = soup.find_all('li', class_='ipc-metadata-list-summary-item')
             
-            while True:
-                logger.info(f"Scraping page {page}...")
-                
-                # Construct URL with pagination
-                if page == 1:
-                    page_url = base_url
-                else:
-                    page_url = f"{base_url}?page={page}"
-                
-                response = self.session.get(page_url)
-                response.raise_for_status()
-                soup = BeautifulSoup(response.text, 'html.parser')
-                
-                # Find all movie items
+            if not movie_items:
+                # Try alternative: direct div children
                 movie_items = soup.find_all('div', class_='ipc-metadata-list-summary-item__c')
-                
-                if not movie_items:
-                    # Try alternative selectors
-                    movie_items = soup.find_all('div', class_='lister-item')
-                
-                if not movie_items:
-                    logger.info(f"No more movies found on page {page}")
-                    break
-                
-                # Extract movies from current page
-                page_movies = []
-                for item in movie_items:
-                    movie = self._extract_movie_from_item(item)
-                    if movie:
-                        page_movies.append(movie)
-                
-                if not page_movies:
-                    logger.info(f"No valid movies found on page {page}, stopping")
-                    break
-                
-                all_movies.extend(page_movies)
-                logger.info(f"Found {len(page_movies)} movies on page {page}, total: {len(all_movies)}")
-                
-                # Check if there's a next page
-                next_button = soup.find('button', class_='ipc-see-more__button')
-                if not next_button or page >= 20:  # Safety limit of 20 pages
-                    break
-                
-                page += 1
-                time.sleep(1)  # Be nice to IMDB between pages
             
-            logger.info(f"Found total of {len(all_movies)} movies across {page} page(s)")
+            if not movie_items:
+                # Old IMDB layout
+                movie_items = soup.find_all('div', class_='lister-item-content')
+            
+            if not movie_items:
+                # Another old layout variant
+                movie_items = soup.find_all('div', class_='lister-item')
+            
+            logger.info(f"Found {len(movie_items)} items on page")
+            
+            # Extract movies
+            all_movies = []
+            for item in movie_items:
+                movie = self._extract_movie_from_item(item)
+                if movie:
+                    all_movies.append(movie)
+            
+            logger.info(f"Successfully extracted {len(all_movies)} movies from list")
             return category, festival_year, all_movies
             
         except Exception as e:
