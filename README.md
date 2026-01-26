@@ -14,6 +14,28 @@ Docker container that automatically syncs Sundance Film Festival movies from IMD
 
 ## Quick Start
 
+### Option 1: Using Pre-built Image from GitHub Container Registry
+
+```bash
+# Pull the latest image
+docker pull ghcr.io/YOUR_USERNAME/collect-dance:latest
+
+# Run with required volume mount
+docker run -d \
+  --name sundance-sync \
+  -v /path/to/your/data:/data \
+  -e IMDB_LISTS="https://www.imdb.com/list/ls4152098384/" \
+  -e RADARR_URL="http://radarr:7878" \
+  -e RADARR_API_KEY="your_key" \
+  -e PLEX_URL="http://plex:32400" \
+  -e PLEX_TOKEN="your_token" \
+  ghcr.io/YOUR_USERNAME/collect-dance:latest
+```
+
+**Note:** If the repository is public, the container image will also be public by default. You can make it private in GitHub Package settings.
+
+### Option 2: Build from Source
+
 ### 1. Clone and Configure
 
 ```bash
@@ -41,6 +63,10 @@ services:
       # Plex settings
       - PLEX_URL=http://your-plex-url:32400
       - PLEX_TOKEN=your_plex_token
+    
+    volumes:
+      # REQUIRED: Specify where to store the database
+      - /path/to/your/data:/data  # Change this to your desired path
 ```
 
 ### 2. Build and Run
@@ -235,9 +261,67 @@ export RUN_ONCE=true  # For development, run once
 python main.py
 ```
 
-### Database Location
+### Volume Mounts (Required)
 
-By default, the database is stored in `/data/sundance.db` inside the container, mounted to `./data/` on your host.
+The container requires a volume mount to persist the SQLite database between runs:
+
+```yaml
+volumes:
+  - /path/to/your/data:/data
+```
+
+The database file will be stored at `/data/sundance.db` inside the container. You **must** specify a host path to persist this data.
+
+**Examples:**
+
+```bash
+# Docker run
+docker run -v /home/user/sundance-data:/data ...
+
+# Docker Compose
+volumes:
+  - /home/user/sundance-data:/data
+  # or use a named volume
+  - sundance-data:/data
+
+# For named volumes, add at the bottom of docker-compose.yml:
+volumes:
+  sundance-data:
+```
+
+## GitHub Container Registry
+
+This project includes a GitHub Action that automatically builds and publishes multi-platform Docker images (amd64 and arm64) to GitHub Container Registry.
+
+### Image Visibility
+
+- **Public Repository**: Container images are public by default
+- **Private Repository**: Container images are private by default
+- You can change package visibility in: Repository → Packages → Package settings
+
+### Building Images
+
+Images are automatically built on:
+- Push to `main` or `master` branch
+- New version tags (e.g., `v1.0.0`)
+- Manual workflow dispatch
+
+### Supported Platforms
+
+- `linux/amd64` (x86_64)
+- `linux/arm64` (ARM64/aarch64)
+
+### Using the Pre-built Image
+
+```bash
+# Pull latest
+docker pull ghcr.io/YOUR_USERNAME/collect-dance:latest
+
+# Pull specific version
+docker pull ghcr.io/YOUR_USERNAME/collect-dance:v1.0.0
+```
+
+Replace `YOUR_USERNAME` with your GitHub username or organization name.
 
 ## License
 
