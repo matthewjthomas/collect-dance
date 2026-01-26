@@ -181,8 +181,12 @@ class IMDBScraper:
         try:
             base_url = list_url.rstrip('/')
             
+            # Try to use compact view which shows all items without JavaScript
+            # Append view=compact or use the old list format
+            fetch_url = f"{base_url}?view=compact"
+            
             # Fetch the page
-            response = self.session.get(base_url)
+            response = self.session.get(fetch_url)
             response.raise_for_status()
             soup = BeautifulSoup(response.text, 'html.parser')
             
@@ -190,6 +194,8 @@ class IMDBScraper:
             list_title = soup.find('h1', class_='ipc-title__text')
             if not list_title:
                 list_title = soup.find('h1')
+            if not list_title:
+                list_title = soup.find('h1', class_='header')
             
             title_text = list_title.get_text() if list_title else ""
             logger.info(f"List title: {title_text}")
@@ -198,8 +204,12 @@ class IMDBScraper:
             category = self._extract_category_from_title(title_text)
             
             # Try multiple selectors for different IMDB layouts
-            # Modern IMDB uses li.ipc-metadata-list-summary-item
-            movie_items = soup.find_all('li', class_='ipc-metadata-list-summary-item')
+            # Compact view uses simpler structure
+            movie_items = soup.find_all('div', class_='list-item')
+            
+            if not movie_items:
+                # Modern IMDB uses li.ipc-metadata-list-summary-item
+                movie_items = soup.find_all('li', class_='ipc-metadata-list-summary-item')
             
             if not movie_items:
                 # Try alternative: direct div children
@@ -213,7 +223,24 @@ class IMDBScraper:
                 # Another old layout variant
                 movie_items = soup.find_all('div', class_='lister-item')
             
-            logger.info(f"Found {len(movie_items)} items on page")
+            logger.info(f"Found {len(movie_items)} items on page with URL: {fetch_url}")
+            
+            # If compact view didn't work, try detail view with explicit page size
+            if len(movie_items) < 50:
+                logger.info("Trying detail view with larger page size...")
+                fetch_url = f"{base_url}?view=detail&sort=list_order,asc&mode=detail"
+                response = self.session.get(fetch_url)
+                response.raise_for_status()
+                soup = BeautifulSoup(response.text, 'html.parser')
+                
+                # Try all selectors again
+                movie_items = soup.find_all('div', class_='list-item') or \
+                             soup.find_all('li', class_='ipc-metadata-list-summary-item') or \
+                             soup.find_all('div', class_='ipc-metadata-list-summary-item__c') or \
+                             soup.find_all('div', class_='lister-item-content') or \
+                             soup.find_all('div', class_='lister-item')
+                
+                logger.info(f"Found {len(movie_items)} items with detail view")
             
             # Extract movies
             all_movies = []
@@ -223,6 +250,11 @@ class IMDBScraper:
                     all_movies.append(movie)
             
             logger.info(f"Successfully extracted {len(all_movies)} movies from list")
+            
+            # Log a warning if we only got 25 items (likely JavaScript-limited)
+            if len(all_movies) == 25:
+                logger.warning("Only found 25 movies - IMDB may be limiting results. The page may require JavaScript to load all items.")
+            
             return category, festival_year, all_movies
             
         except Exception as e:
