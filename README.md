@@ -122,16 +122,35 @@ Or use this URL (while signed in): `https://plex.tv/api/v2/user` and look for th
 
 **Option 1: Via Radarr UI**
 1. Go to Radarr → Settings → Profiles
-2. The profiles are listed in order (1, 2, 3, etc.)
-3. First profile = ID 1, Second = ID 2, etc.
+2. The profiles are listed in order starting from ID 1
+3. Count from the top: First profile = ID 1, Second = ID 2, etc.
+4. Note: The **default is profile ID 1 (Any)** if not specified
 
-**Option 2: Via API**
+**Option 2: Via API (Recommended for accuracy)**
 ```bash
 curl -X GET "http://your-radarr-url:7878/api/v3/qualityprofile" \
   -H "X-Api-Key: your_radarr_api_key"
 ```
 
-The response will show all profiles with their IDs and names.
+The response will show all profiles. Look for the `"id"` field **at the bottom** of each profile object (not the nested quality IDs):
+```json
+[
+  {
+    "name": "Any",
+    "upgradeAllowed": true,
+    ...
+    "id": 1
+  },
+  {
+    "name": "2160p-1080p - Non English",
+    "upgradeAllowed": true,
+    ...
+    "id": 9
+  }
+]
+```
+
+Use the `id` value at the bottom of the profile object. For example, for "2160p-1080p - Non English" with `"id": 9`, set `RADARR_QUALITY_PROFILE_ID=9`.
 
 ### Finding IMDB Lists
 
