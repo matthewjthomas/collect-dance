@@ -625,24 +625,24 @@ class SundanceSync:
         if not self.imdb_lists or not self.imdb_lists[0]:
             logger.error("No IMDB lists configured. Set IMDB_LISTS environment variable.")
             return
-        # Use movie-specific category if available, otherwise use list category
-                movie_category = movie.get('category', category)
-                self.db.add_movie(
-                    imdb_id=movie['imdb_id'],
-                    title=movie['title'],
-                    year=movie['year'],
-                    category=movie_rl.strip()
+        
+        # Step 1: Scrape IMDB lists
+        logger.info("Step 1: Scraping IMDB lists...")
+        for list_url in self.imdb_lists:
+            list_url = list_url.strip()
             if not list_url:
                 continue
             
             category, festival_year, movies = self.scraper.scrape_list(list_url)
             
             for movie in movies:
+                # Use movie-specific category if available, otherwise use list category
+                movie_category = movie.get('category', category)
                 self.db.add_movie(
                     imdb_id=movie['imdb_id'],
                     title=movie['title'],
                     year=movie['year'],
-                    category=category,
+                    category=movie_category,
                     festival_year=festival_year
                 )
             
