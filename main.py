@@ -536,49 +536,62 @@ class PlexAPI:
                 return section.get('key')
         return None
     
-    def search_movie(self, imdb_id: str, library_key: str, title: str = None) -> Optional[Dict]:
-        """Search for a movie by IMDB ID in Plex (strict IMDB ID matching only)"""
+    def search_movie(self, imdb_id: str, library_key: str, title: str = None, year: int = None) -> Optional[Dict]:
+        """Search for a movie in Plex by title and year"""
         try:
-            # Try multiple IMDB ID formats with guid parameter
-            for guid_format in [f'imdb://{imdb_id}', f'com.plexapp.agents.imdb://{imdb_id}', imdb_id]:
-                response = self.session.get(
-                    f'{self.url}/library/sections/{library_key}/all',
-                    params={'guid': guid_format}
-                )
-                if response.ok:
-                    data = response.json()
-                    metadata = data.get('MediaContainer', {}).get('Metadata', [])
-                    if metadata:
-                        logger.debug(f"Found movie {imdb_id} ({title}) with guid format: {guid_format}")
-                        return metadata[0]
+            if not title:
+                logger.debug(f"No title provided for {imdb_id}, cannot search")
+                return None
             
-            # Try title search but ONLY accept results that have matching IMDB ID in GUIDs
-            if title:
-                logger.debug(f"Trying title search for {title} ({imdb_id}) with IMDB ID verification")
-                response = self.session.get(
-                    f'{self.url}/library/sections/{library_key}/all',
-                    params={'title': title}
-                )
-                if response.ok:
-                    data = response.json()
-                    candidates = data.get('MediaContainer', {}).get('Metadata', [])
-                    
+            # Search by title
+            logger.debug(f"Searching Plex for: {title} ({year})")
+            response = self.session.get(
+                f'{self.url}/library/sections/{library_key}/all',
+                params={'title': title}
+            )
+            
+            if response.ok:
+                data = response.json()
+                candidates = data.get('MediaContainer', {}).get('Metadata', [])
+                
+                if not candidates:
+                    logger.debug(f"No matches found for title: {title}")
+                    return None
+                
+                # If year is provided, try to match by year
+                if year:
                     for candidate in candidates:
-                        # Check all GUIDs for this movie
-                        guids = candidate.get('Guid', [])
-                        if guids:
-                            for guid_obj in guids:
-                                guid_id = guid_obj.get('id', '')
-                                # Check if IMDB ID appears in any GUID
-                                if imdb_id in guid_id.lower():
-                                    logger.debug(f"Found and verified movie {title} ({imdb_id}) via title search")
-                                    return candidate
+                        candidate_year = candidate.get('year')
+                        candidate_title = candidate.get('title', '')
+                        
+                        # Check if title and year match
+                        if candidate_year == year and candidate_title.lower() == title.lower():
+                            logger.debug(f"Found exact match: {candidate_title} ({candidate_year})")
+                            return candidate
+                    
+                    # Try fuzzy year match (within 1 year, for release date differences)
+                    for candidate in candidates:
+                        candidate_year = candidate.get('year')
+                        candidate_title = candidate.get('title', '')
+                        
+                        if candidate_year and abs(candidate_year - year) <= 1 and candidate_title.lower() == title.lower():
+                            logger.debug(f"Found close match: {candidate_title} ({candidate_year}) for search year {year}")
+                            return candidate
+                
+                # No year provided or no year match, return first exact title match
+                for candidate in candidates:
+                    if candidate.get('title', '').lower() == title.lower():
+                        logger.debug(f"Found title match: {candidate.get('title')} (no year verification)")
+                        return candidate
+                
+                logger.debug(f"Found candidates but no exact match for {title} ({year})")
+                return None
             
-            logger.debug(f"Movie not found in Plex: {imdb_id} ({title})")
+            logger.debug(f"Movie not found in Plex: {title} ({year})")
             return None
             
         except Exception as e:
-            logger.error(f"Error searching for movie {imdb_id} in Plex: {str(e)}")
+            logger.error(f"Error searching for movie {title} in Plex: {str(e)}")
             return None
     
     def create_collection(self, library_key: str, collection_name: str, movie_keys: List[str]) -> bool:
@@ -797,12 +810,17 @@ class SundanceSync:
             if library_key:
                 collections = self.db.get_collections()
                 
-                logger.info(f"Creating {len(collections)} collections in Plex")
-                
-                for collection in collections:
-                    festival_year = collection['festival_year']
-                    category = collection['category']
-                    collection_name = f"Sundance {festival_year} - {category}"
+                logger.info(f"Creating {len(collections)} co
+                            movie['imdb_id'], 
+                            library_key, 
+                            movie['title'],
+                            movie['year']
+                        )
+                        if plex_movie:
+                            plex_keys.append(plex_movie.get('ratingKey'))
+                            logger.debug(f"Found '{movie['title']}' ({movie['year']}) in Plex")
+                        else:
+                            logger.debug(f"Could not find '{movie['title']}' ({movie['year
                     
                     # Get movies in this collection
                     movies = self.db.get_movies_by_collection(festival_year, category)
