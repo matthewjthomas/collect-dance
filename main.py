@@ -515,9 +515,9 @@ class PlexAPI:
         return None
     
     def search_movie(self, imdb_id: str, library_key: str, title: str = None) -> Optional[Dict]:
-        """Search for a movie by IMDB ID in Plex, with fallback to title search"""
+        """Search for a movie by IMDB ID in Plex (strict matching only)"""
         try:
-            # Try IMDB ID search first - try multiple formats
+            # Try multiple IMDB ID formats
             for guid_format in [f'imdb://{imdb_id}', f'com.plexapp.agents.imdb://{imdb_id}', imdb_id]:
                 response = self.session.get(
                     f'{self.url}/library/sections/{library_key}/all',
@@ -527,31 +527,26 @@ class PlexAPI:
                     data = response.json()
                     metadata = data.get('MediaContainer', {}).get('Metadata', [])
                     if metadata:
-                        logger.debug(f"Found movie {imdb_id} with guid format: {guid_format}")
+                        logger.debug(f"Found movie {imdb_id} ({title}) with guid format: {guid_format}")
                         return metadata[0]
             
-            # Fallback to title search if IMDB ID search fails
+            # Also check all movies and look for IMDB ID in their GUIDs
+            # This handles cases where Plex stores the IMDB ID differently
             if title:
-                logger.debug(f"IMDB ID search failed for {imdb_id}, trying title search: {title}")
                 response = self.session.get(
-                    f'{self.url}/library/sections/{library_key}/all',
-                    params={'title': title}
+                    f'{self.url}/library/sections/{library_key}/all'
                 )
                 if response.ok:
                     data = response.json()
-                    metadata = data.get('MediaContainer', {}).get('Metadata', [])
-                    if metadata:
-                        # Check if any result has matching IMDB ID in GUIDs
-                        for item in metadata:
-                            guids = item.get('Guid', [])
-                            for guid in guids:
-                                guid_id = guid.get('id', '')
-                                if imdb_id in guid_id:
-                                    logger.debug(f"Found movie via title search and verified IMDB ID")
-                                    return item
-                        # If no IMDB match, return first title match
-                        logger.debug(f"Found movie via title search (IMDB ID not verified)")
-                        return metadata[0]
+                    all_movies = data.get('MediaContainer', {}).get('Metadata', [])
+                    for movie in all_movies:
+                        # Check if this movie has the IMDB ID in any of its GUIDs
+                        guids = movie.get('Guid', [])
+                        for guid in guids:
+                            guid_id = guid.get('id', '')
+                            if imdb_id in guid_id:
+                                logger.debug(f"Found movie {title} ({imdb_id}) by scanning all GUIDs")
+                                return movie
             
             logger.debug(f"Movie not found in Plex: {imdb_id} ({title})")
             return None
