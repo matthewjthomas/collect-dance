@@ -756,7 +756,14 @@ class SundanceSync:
             logger.info("Step 2: Adding movies to Radarr...")
             movies_to_add = self.db.get_movies_not_in_radarr()
             
-            logger.info(f"Found {len(movies_to_add)} movies to add to Radarr")
+            # Filter out Special Screenings and Episodic categories
+            excluded_categories = ['special screenings', 'episodic']
+            movies_to_add = [
+                m for m in movies_to_add 
+                if m['category'].lower() not in excluded_categories
+            ]
+            
+            logger.info(f"Found {len(movies_to_add)} movies to add to Radarr (excluding Special Screenings and Episodic)")
             
             if movies_to_add:
                 # Fetch all Radarr movies once for efficient lookup
@@ -810,7 +817,14 @@ class SundanceSync:
             if library_key:
                 collections = self.db.get_collections()
                 
-                logger.info(f"Creating {len(collections)} collections in Plex")
+                # Filter out Special Screenings and Episodic categories
+                excluded_categories = ['special screenings', 'episodic']
+                collections = [
+                    c for c in collections 
+                    if c['category'].lower() not in excluded_categories
+                ]
+                
+                logger.info(f"Creating {len(collections)} collections in Plex (excluding Special Screenings and Episodic)")
                 
                 for collection in collections:
                     festival_year = collection['festival_year']
