@@ -196,10 +196,19 @@ class IMDBScraper:
             chrome_options.add_argument('--window-size=1920,1080')
             chrome_options.add_argument('user-agent=Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36')
             
+            # Use chromium-driver from system if available (for Docker), otherwise use webdriver-manager
+            chrome_options.binary_location = '/usr/bin/chromium'
+            
             # Initialize Chrome driver with webdriver-manager
             logger.info("Starting headless Chrome browser...")
-            service = Service(ChromeDriverManager().install())
-            driver = webdriver.Chrome(service=service, options=chrome_options)
+            try:
+                # Try system chromedriver first (from chromium-driver package)
+                service = Service('/usr/bin/chromedriver')
+                driver = webdriver.Chrome(service=service, options=chrome_options)
+            except:
+                # Fall back to webdriver-manager
+                service = Service(ChromeDriverManager().install())
+                driver = webdriver.Chrome(service=service, options=chrome_options)
             
             # Load the page
             base_url = list_url.rstrip('/')
