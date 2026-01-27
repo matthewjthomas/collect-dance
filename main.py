@@ -656,9 +656,7 @@ class SundanceSync:
             logger.info("Step 2: Adding movies to Radarr...")
             movies_to_add = self.db.get_movies_not_in_radarr()
             
-            # Filter out Legacy movies
-            movies_to_add = [m for m in movies_to_add if 'legacy' not in m['category'].lower()]
-            logger.info(f"Found {len(movies_to_add)} non-Legacy movies to add to Radarr")
+            logger.info(f"Found {len(movies_to_add)} movies to add to Radarr")
             
             for movie in movies_to_add:
                 movie_data = self.radarr.search_movie(movie['imdb_id'])
@@ -686,9 +684,7 @@ class SundanceSync:
             if library_key:
                 collections = self.db.get_collections()
                 
-                # Filter out Legacy collections
-                collections = [c for c in collections if 'legacy' not in c['category'].lower()]
-                logger.info(f"Creating {len(collections)} non-Legacy collections in Plex")
+                logger.info(f"Creating {len(collections)} collections in Plex")
                 
                 for collection in collections:
                     festival_year = collection['festival_year']
