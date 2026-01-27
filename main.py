@@ -810,7 +810,20 @@ class SundanceSync:
             if library_key:
                 collections = self.db.get_collections()
                 
-                logger.info(f"Creating {len(collections)} co
+                logger.info(f"Creating {len(collections)} collections in Plex")
+                
+                for collection in collections:
+                    festival_year = collection['festival_year']
+                    category = collection['category']
+                    collection_name = f"Sundance {festival_year} - {category}"
+                    
+                    # Get movies in this collection
+                    movies = self.db.get_movies_by_collection(festival_year, category)
+                    
+                    # Find Plex rating keys for these movies
+                    plex_keys = []
+                    for movie in movies:
+                        plex_movie = self.plex.search_movie(
                             movie['imdb_id'], 
                             library_key, 
                             movie['title'],
@@ -820,20 +833,7 @@ class SundanceSync:
                             plex_keys.append(plex_movie.get('ratingKey'))
                             logger.debug(f"Found '{movie['title']}' ({movie['year']}) in Plex")
                         else:
-                            logger.debug(f"Could not find '{movie['title']}' ({movie['year
-                    
-                    # Get movies in this collection
-                    movies = self.db.get_movies_by_collection(festival_year, category)
-                    
-                    # Find Plex rating keys for these movies
-                    plex_keys = []
-                    for movie in movies:
-                        plex_movie = self.plex.search_movie(movie['imdb_id'], library_key, movie['title'])
-                        if plex_movie:
-                            plex_keys.append(plex_movie.get('ratingKey'))
-                            logger.debug(f"Found '{movie['title']}' in Plex")
-                        else:
-                            logger.debug(f"Could not find '{movie['title']}' ({movie['imdb_id']}) in Plex")
+                            logger.debug(f"Could not find '{movie['title']}' ({movie['year']}) in Plex")
                         time.sleep(0.5)
                     
                     if plex_keys:
