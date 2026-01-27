@@ -386,6 +386,10 @@ class IMDBScraper:
             # Look for explicit Sundance category mentions
             if 'legacy' in item_text or 'sundance legacy' in item_text:
                 category = 'Legacy'
+            elif 'episodic' in item_text or 'series' in item_text:
+                category = 'Episodic'
+            elif 'special screening' in item_text or 'special screenings' in item_text:
+                category = 'Special Screenings'
             elif 'u.s. documentary' in item_text or 'world documentary' in item_text or 'documentary competition' in item_text:
                 category = 'Documentary'
             elif 'u.s. dramatic' in item_text or 'world dramatic' in item_text or 'dramatic competition' in item_text:
@@ -616,10 +620,10 @@ class PlexAPI:
                         logger.info(f"Collection '{collection_name}' already exists (key: {collection_key}), adding movies...")
                         break
             
-            # If collection doesn't exist, create it with the first movie
+            # If collection doesn't exist, create it by adding movies to a new collection
             if not collection_key:
                 first_movie_key = movie_keys[0]
-                logger.info(f"Creating new collection '{collection_name}' with movie {first_movie_key}")
+                logger.info(f"Creating new collection '{collection_name}' with first movie {first_movie_key}")
                 
                 # Add collection tag to first movie
                 response = self.session.put(
@@ -655,12 +659,15 @@ class PlexAPI:
                     logger.error(f"Could not find collection after creation")
                     return False
                 
-                # Add remaining movies
-                movie_keys = movie_keys[1:]
+                # Add remaining movies (skip first since it's already in)
+                movie_keys_to_add = movie_keys[1:]
+            else:
+                # Collection exists, add all movies
+                movie_keys_to_add = movie_keys
             
             # Add movies to collection
             added_count = 0
-            for movie_key in movie_keys:
+            for movie_key in movie_keys_to_add:
                 response = self.session.put(
                     f'{self.url}/library/sections/{library_key}/all',
                     params={
@@ -674,8 +681,9 @@ class PlexAPI:
                 else:
                     logger.warning(f"Failed to add movie {movie_key} to collection: {response.status_code}")
             
-            total_movies = len(movie_keys) + (1 if collection_key else 0)
-            logger.info(f"Collection '{collection_name}' now has {added_count + 1} movies")
+            # Calculate total: if we created new collection, +1 for first movie, otherwise just added count
+            total_in_collection = (added_count + 1) if not collection_key or len(movie_keys_to_add) < len(movie_keys) else added_count
+            logger.info(f"Collection '{collection_name}' updated with {total_in_collection} movies")
             return True
             
         except Exception as e:
@@ -844,8 +852,11 @@ class SundanceSync:
                             movie['year']
                         )
                         if plex_movie:
-                            plex_keys.append(plex_movie.get('ratingKey'))
-                            logger.debug(f"Found '{movie['title']}' ({movie['year']}) in Plex")
+                            plex_title = plex_movie.get('title')
+                            plex_year = plex_movie.get('year')
+                            plex_key = plex_movie.get('ratingKey')
+                            plex_keys.append(plex_key)
+                            logger.info(f"Matched: '{movie['title']}' ({movie['year']}) -> Plex: '{plex_title}' ({plex_year}) [Key: {plex_key}]")
                         else:
                             logger.debug(f"Could not find '{movie['title']}' ({movie['year']}) in Plex")
                         time.sleep(0.5)
