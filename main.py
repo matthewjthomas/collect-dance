@@ -563,51 +563,60 @@ class PlexAPI:
     def create_collection(self, library_key: str, collection_name: str, movie_keys: List[str]) -> bool:
         """Create or update a collection in Plex"""
         try:
-            # First, check if collection exists
-            response = self.session.get(
-                f'{self.url}/library/sections/{library_key}/collections',
-                params={'title': collection_name}
-            )
-            
-            if response.ok:
-                data = response.json()
-                collections = data.get('MediaContainer', {}).get('Metadata', [])
-                if collections:
-                    collection_key = collections[0].get('ratingKey')
-                    logger.info(f"Collection '{collection_name}' already exists, updating...")
-                    return self._add_to_collection(collection_key, movie_keys)
-            
-            # Create new collection
             if not movie_keys:
                 logger.warning(f"No movies to add to collection '{collection_name}'")
                 return False
             
-            # Add first movie and create collection
-            first_movie_key = movie_keys[0]
-            response = self.session.post(
-                f'{self.url}/library/metadata/{first_movie_key}/collections',
-                params={'title': collection_name}
-            )
-            response.raise_for_status()
-            
-            # Find the newly created collection
+            # First, check if collection exists
             response = self.session.get(
-                f'{self.url}/library/sections/{library_key}/collections',
-                params={'title': collection_name}
+                f'{self.url}/library/sections/{library_key}/collections'
             )
-            data = response.json()
-            collections = data.get('MediaContainer', {}).get('Metadata', [])
             
-            if collections:
-                collection_key = collections[0].get('ratingKey')
-                # Add remaining movies
-                for movie_key in movie_keys[1:]:
-                    self._add_to_collection(collection_key, [movie_key])
+            collection_key = None
+            if response.ok:
+                data = response.json()
+                collections = data.get('MediaContainer', {}).get('Metadata', [])
+                for coll in collections:
+                    if coll.get('title') == collection_name:
+                        collection_key = coll.get('ratingKey')
+                        logger.info(f"Collection '{collection_name}' already exists, updating...")
+                        break
+            
+            # If collection doesn't exist, create it by adding movies to a new collection
+            if not collection_key:
+                # Build the URI list for all movies
+                movie_uris = ','.join([f'server://library/metadata/{key}' for key in movie_keys])
                 
-                logger.info(f"Created collection '{collection_name}' with {len(movie_keys)} movies")
+                # Create collection with all movies at once
+                response = self.session.post(
+                    f'{self.url}/library/collections',
+                    params={
+                        'type': '1',  # 1 = movie
+                        'title': collection_name,
+                        'smart': '0',
+                        'sectionId': library_key,
+                        'uri': movie_uris
+                    }
+                )
+                
+                if response.ok:
+                    logger.info(f"Created collection '{collection_name}' with {len(movie_keys)} movies")
+                    return True
+                else:
+                    logger.error(f"Failed to create collection '{collection_name}': {response.status_code} - {response.text}")
+                    return False
+            else:
+                # Collection exists, add any new movies to it
+                for movie_key in movie_keys:
+                    response = self.session.put(
+                        f'{self.url}/library/collections/{collection_key}/items',
+                        params={'uri': f'server://library/metadata/{movie_key}'}
+                    )
+                    if not response.ok:
+                        logger.warning(f"Failed to add movie {movie_key} to collection: {response.status_code}")
+                
+                logger.info(f"Updated collection '{collection_name}' with {len(movie_keys)} movies")
                 return True
-            
-            return False
             
         except Exception as e:
             logger.error(f"Error creating collection '{collection_name}': {str(e)}")
@@ -737,8 +746,11 @@ class SundanceSync:
                         time.sleep(0.5)
                     
                     if plex_keys:
-                        self.plex.create_collection(library_key, collection_name, plex_keys)
-                        logger.info(f"Created collection '{collection_name}' with {len(plex_keys)} movies")
+                        success = self.plex.create_collection(library_key, collection_name, plex_keys)
+                        if success:
+                            logger.info(f"Successfully created/updated collection '{collection_name}' with {len(plex_keys)} movies")
+                        else:
+                            logger.error(f"Failed to create collection '{collection_name}'")
                     else:
                         logger.warning(f"No movies found in Plex for collection '{collection_name}'")
             else:
