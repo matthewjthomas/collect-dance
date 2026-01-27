@@ -390,18 +390,18 @@ class IMDBScraper:
                 category = 'Episodic'
             elif 'special screening' in item_text or 'special screenings' in item_text:
                 category = 'Special Screenings'
+            elif 'short film' in item_text or 'shorts program' in item_text or 'short' in item_text:
+                category = 'Shorts'
             elif 'u.s. documentary' in item_text or 'world documentary' in item_text or 'documentary competition' in item_text:
                 category = 'Documentary'
             elif 'u.s. dramatic' in item_text or 'world dramatic' in item_text or 'dramatic competition' in item_text:
                 category = 'Dramatic'
+            elif 'next' in item_text or 'next program' in item_text or 'next section' in item_text:
+                category = 'NEXT'
             elif 'premiere' in item_text or 'premières' in item_text:
                 category = 'Premieres'
             elif 'midnight' in item_text:
                 category = 'Midnight'
-            elif 'next' in item_text and 'sundance' in item_text:
-                category = 'NEXT'
-            elif 'short film' in item_text or 'short' in item_text:
-                category = 'Shorts'
             
             # Log the full item text for debugging (first 200 chars)
             logger.debug(f"Movie: {title} - Item text preview: {item_text[:200]}")
@@ -764,14 +764,14 @@ class SundanceSync:
             logger.info("Step 2: Adding movies to Radarr...")
             movies_to_add = self.db.get_movies_not_in_radarr()
             
-            # Filter out Special Screenings and Episodic categories
-            excluded_categories = ['special screenings', 'episodic']
+            # Filter out excluded categories (shorts, special screenings, episodic, etc.)
+            excluded_categories = ['special screenings', 'episodic', 'shorts']
             movies_to_add = [
                 m for m in movies_to_add 
-                if m['category'].lower() not in excluded_categories
+                if m['category'].lower() not in excluded_categories and 'short' not in m['category'].lower()
             ]
             
-            logger.info(f"Found {len(movies_to_add)} movies to add to Radarr (excluding Special Screenings and Episodic)")
+            logger.info(f"Found {len(movies_to_add)} movies to add to Radarr (excluding Shorts, Special Screenings, and Episodic)")
             
             if movies_to_add:
                 # Fetch all Radarr movies once for efficient lookup
@@ -825,14 +825,14 @@ class SundanceSync:
             if library_key:
                 collections = self.db.get_collections()
                 
-                # Filter out Special Screenings and Episodic categories
-                excluded_categories = ['special screenings', 'episodic']
+                # Filter out excluded categories (shorts, special screenings, episodic, etc.)
+                excluded_categories = ['special screenings', 'episodic', 'shorts']
                 collections = [
                     c for c in collections 
-                    if c['category'].lower() not in excluded_categories
+                    if c['category'].lower() not in excluded_categories and 'short' not in c['category'].lower()
                 ]
                 
-                logger.info(f"Creating {len(collections)} collections in Plex (excluding Special Screenings and Episodic)")
+                logger.info(f"Creating {len(collections)} collections in Plex (excluding Shorts, Special Screenings, and Episodic)")
                 
                 for collection in collections:
                     festival_year = collection['festival_year']
