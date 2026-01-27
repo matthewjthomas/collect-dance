@@ -381,27 +381,56 @@ class IMDBScraper:
             category = None
             
             # Check all text content in the item for category keywords
-            item_text = item.get_text().lower()
+            item_text = item.get_text()
             
-            # Look for explicit Sundance category mentions
-            if 'legacy' in item_text or 'sundance legacy' in item_text:
-                category = 'Legacy'
-            elif 'episodic' in item_text or 'series' in item_text:
-                category = 'Episodic'
-            elif 'special screening' in item_text or 'special screenings' in item_text:
-                category = 'Special Screenings'
-            elif 'short film' in item_text or 'shorts program' in item_text or 'short' in item_text:
-                category = 'Shorts'
-            elif 'u.s. documentary' in item_text or 'world documentary' in item_text or 'documentary competition' in item_text:
-                category = 'Documentary'
-            elif 'u.s. dramatic' in item_text or 'world dramatic' in item_text or 'dramatic competition' in item_text:
-                category = 'Dramatic'
-            elif 'next' in item_text or 'next program' in item_text or 'next section' in item_text:
-                category = 'NEXT'
-            elif 'premiere' in item_text or 'premières' in item_text:
-                category = 'Premieres'
-            elif 'midnight' in item_text:
-                category = 'Midnight'
+            # Look for explicit "Category: " label in the text
+            category_match = re.search(r'Category:\s*(.+?)(?:\n|$)', item_text, re.IGNORECASE)
+            if category_match:
+                category_text = category_match.group(1).strip().lower()
+                logger.debug(f"Found category label: {category_text}")
+                
+                # Map the category text to our categories
+                if 'legacy' in category_text or 'sundance legacy' in category_text:
+                    category = 'Legacy'
+                elif 'episodic' in category_text or 'series' in category_text:
+                    category = 'Episodic'
+                elif 'special screening' in category_text:
+                    category = 'Special Screenings'
+                elif 'short' in category_text:
+                    category = 'Shorts'
+                elif 'documentary' in category_text:
+                    category = 'Documentary'
+                elif 'dramatic' in category_text:
+                    category = 'Dramatic'
+                elif 'next' in category_text:
+                    category = 'NEXT'
+                elif 'premiere' in category_text or 'premières' in category_text:
+                    category = 'Premieres'
+                elif 'midnight' in category_text:
+                    category = 'Midnight'
+            
+            # If no explicit category found, fall back to searching in all text
+            if not category:
+                item_text_lower = item_text.lower()
+                
+                if 'legacy' in item_text_lower or 'sundance legacy' in item_text_lower:
+                    category = 'Legacy'
+                elif 'episodic' in item_text_lower or 'series' in item_text_lower:
+                    category = 'Episodic'
+                elif 'special screening' in item_text_lower or 'special screenings' in item_text_lower:
+                    category = 'Special Screenings'
+                elif 'short film' in item_text_lower or 'shorts program' in item_text_lower or 'short' in item_text_lower:
+                    category = 'Shorts'
+                elif 'u.s. documentary' in item_text_lower or 'world documentary' in item_text_lower or 'documentary competition' in item_text_lower:
+                    category = 'Documentary'
+                elif 'u.s. dramatic' in item_text_lower or 'world dramatic' in item_text_lower or 'dramatic competition' in item_text_lower:
+                    category = 'Dramatic'
+                elif 'next' in item_text_lower or 'next program' in item_text_lower or 'next section' in item_text_lower:
+                    category = 'NEXT'
+                elif 'premiere' in item_text_lower or 'premières' in item_text_lower:
+                    category = 'Premieres'
+                elif 'midnight' in item_text_lower:
+                    category = 'Midnight'
             
             # Log the full item text for debugging (first 200 chars)
             logger.debug(f"Movie: {title} - Item text preview: {item_text[:200]}")
