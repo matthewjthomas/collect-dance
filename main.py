@@ -275,9 +275,20 @@ class IMDBScraper:
             for item in movie_items:
                 movie = self._extract_movie_from_item(item)
                 if movie:
+                    # If movie has its own category from description, use it; otherwise use list category
+                    if not movie.get('category'):
+                        movie['category'] = category
                     all_movies.append(movie)
             
             logger.info(f"Successfully extracted {len(all_movies)} movies from list")
+            
+            # Count categories
+            category_counts = {}
+            for movie in all_movies:
+                cat = movie.get('category', 'Unknown')
+                category_counts[cat] = category_counts.get(cat, 0) + 1
+            
+            logger.info(f"Movies by category: {category_counts}")
             
             return category, festival_year, all_movies
             
@@ -366,10 +377,34 @@ class IMDBScraper:
                 # Default to current year if not found
                 year = datetime.now().year
             
+            # Try to extract category from description or note in the list item
+            category = None
+            # Look for description text that might contain category info
+            desc_elem = item.find('div', class_='ipc-html-content-inner-div')
+            if not desc_elem:
+                desc_elem = item.find('div', class_='ipc-list-card__content')
+            
+            if desc_elem:
+                desc_text = desc_elem.get_text().lower()
+                # Check for category keywords in description
+                if 'legacy' in desc_text:
+                    category = 'Legacy'
+                elif 'documentary' in desc_text or 'doc' in desc_text:
+                    category = 'Documentary'
+                elif 'premiere' in desc_text or 'premières' in desc_text:
+                    category = 'Premieres'
+                elif 'midnight' in desc_text:
+                    category = 'Midnight'
+                elif 'next' in desc_text:
+                    category = 'NEXT'
+                elif 'short' in desc_text:
+                    category = 'Shorts'
+            
             return {
                 'imdb_id': imdb_id,
                 'title': title,
-                'year': year
+                'year': year,
+                'category': category  # May be None if not detected
             }
             
         except Exception as e:
@@ -590,11 +625,13 @@ class SundanceSync:
         if not self.imdb_lists or not self.imdb_lists[0]:
             logger.error("No IMDB lists configured. Set IMDB_LISTS environment variable.")
             return
-        
-        # Step 1: Scrape IMDB lists
-        logger.info("Step 1: Scraping IMDB lists...")
-        for list_url in self.imdb_lists:
-            list_url = list_url.strip()
+        # Use movie-specific category if available, otherwise use list category
+                movie_category = movie.get('category', category)
+                self.db.add_movie(
+                    imdb_id=movie['imdb_id'],
+                    title=movie['title'],
+                    year=movie['year'],
+                    category=movie_rl.strip()
             if not list_url:
                 continue
             
