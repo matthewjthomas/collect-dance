@@ -579,47 +579,73 @@ class PlexAPI:
                 for coll in collections:
                     if coll.get('title') == collection_name:
                         collection_key = coll.get('ratingKey')
-                        logger.info(f"Collection '{collection_name}' already exists, updating...")
+                        logger.info(f"Collection '{collection_name}' already exists (key: {collection_key}), adding movies...")
                         break
             
-            # If collection doesn't exist, create it by adding movies to a new collection
+            # If collection doesn't exist, create it with the first movie
             if not collection_key:
-                # Build the URI list for all movies
-                movie_uris = ','.join([f'server://library/metadata/{key}' for key in movie_keys])
+                first_movie_key = movie_keys[0]
+                logger.info(f"Creating new collection '{collection_name}' with movie {first_movie_key}")
                 
-                # Create collection with all movies at once
-                response = self.session.post(
-                    f'{self.url}/library/collections',
+                # Add collection tag to first movie
+                response = self.session.put(
+                    f'{self.url}/library/sections/{library_key}/all',
                     params={
-                        'type': '1',  # 1 = movie
-                        'title': collection_name,
-                        'smart': '0',
-                        'sectionId': library_key,
-                        'uri': movie_uris
+                        'type': '1',
+                        'id': first_movie_key,
+                        'collection[0].tag.tag': collection_name
                     }
                 )
                 
-                if response.ok:
-                    logger.info(f"Created collection '{collection_name}' with {len(movie_keys)} movies")
-                    return True
-                else:
-                    logger.error(f"Failed to create collection '{collection_name}': {response.status_code} - {response.text}")
+                if not response.ok:
+                    logger.error(f"Failed to create collection by tagging movie: {response.status_code} - {response.text}")
                     return False
-            else:
-                # Collection exists, add any new movies to it
-                for movie_key in movie_keys:
-                    response = self.session.put(
-                        f'{self.url}/library/collections/{collection_key}/items',
-                        params={'uri': f'server://library/metadata/{movie_key}'}
-                    )
-                    if not response.ok:
-                        logger.warning(f"Failed to add movie {movie_key} to collection: {response.status_code}")
                 
-                logger.info(f"Updated collection '{collection_name}' with {len(movie_keys)} movies")
-                return True
+                # Wait a moment for collection to be created
+                time.sleep(1)
+                
+                # Find the newly created collection
+                response = self.session.get(
+                    f'{self.url}/library/sections/{library_key}/collections'
+                )
+                if response.ok:
+                    data = response.json()
+                    collections = data.get('MediaContainer', {}).get('Metadata', [])
+                    for coll in collections:
+                        if coll.get('title') == collection_name:
+                            collection_key = coll.get('ratingKey')
+                            logger.info(f"Collection created with key: {collection_key}")
+                            break
+                
+                if not collection_key:
+                    logger.error(f"Could not find collection after creation")
+                    return False
+                
+                # Add remaining movies
+                movie_keys = movie_keys[1:]
+            
+            # Add movies to collection
+            added_count = 0
+            for movie_key in movie_keys:
+                response = self.session.put(
+                    f'{self.url}/library/sections/{library_key}/all',
+                    params={
+                        'type': '1',
+                        'id': movie_key,
+                        'collection[0].tag.tag': collection_name
+                    }
+                )
+                if response.ok:
+                    added_count += 1
+                else:
+                    logger.warning(f"Failed to add movie {movie_key} to collection: {response.status_code}")
+            
+            total_movies = len(movie_keys) + (1 if collection_key else 0)
+            logger.info(f"Collection '{collection_name}' now has {added_count + 1} movies")
+            return True
             
         except Exception as e:
-            logger.error(f"Error creating collection '{collection_name}': {str(e)}")
+            logger.error(f"Error creating collection '{collection_name}': {str(e)}", exc_info=True)
             return False
     
     def _add_to_collection(self, collection_key: str, movie_keys: List[str]) -> bool:
