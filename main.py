@@ -439,6 +439,22 @@ class RadarrAPI:
             logger.error(f"Error searching for movie {imdb_id}: {str(e)}")
             return None
     
+    def get_movie_by_imdb(self, imdb_id: str) -> Optional[Dict]:
+        """Get a movie from Radarr library by IMDB ID if it already exists"""
+        try:
+            response = self.session.get(f'{self.url}/api/v3/movie')
+            response.raise_for_status()
+            movies = response.json()
+            
+            for movie in movies:
+                if movie.get('imdbId') == imdb_id:
+                    return movie
+            
+            return None
+        except Exception as e:
+            logger.error(f"Error getting movie from Radarr: {str(e)}")
+            return None
+    
     def add_movie(self, movie_data: Dict, root_folder: str, quality_profile_id: int = 1) -> Optional[Dict]:
         """Add a movie to Radarr"""
         try:
@@ -460,6 +476,12 @@ class RadarrAPI:
                 error = response.json()
                 if 'already' in str(error).lower():
                     logger.info(f"Movie {movie_data.get('title')} already exists in Radarr")
+                    # Try to get the existing movie's ID
+                    imdb_id = movie_data.get('imdbId')
+                    if imdb_id:
+                        existing_movie = self.get_movie_by_imdb(imdb_id)
+                        if existing_movie:
+                            return existing_movie
                     return movie_data
                 else:
                     logger.error(f"Error adding movie: {error}")
@@ -515,9 +537,9 @@ class PlexAPI:
         return None
     
     def search_movie(self, imdb_id: str, library_key: str, title: str = None) -> Optional[Dict]:
-        """Search for a movie by IMDB ID in Plex (strict matching only)"""
+        """Search for a movie by IMDB ID in Plex (strict IMDB ID matching only)"""
         try:
-            # Try multiple IMDB ID formats
+            # Try multiple IMDB ID formats with guid parameter
             for guid_format in [f'imdb://{imdb_id}', f'com.plexapp.agents.imdb://{imdb_id}', imdb_id]:
                 response = self.session.get(
                     f'{self.url}/library/sections/{library_key}/all',
@@ -530,23 +552,27 @@ class PlexAPI:
                         logger.debug(f"Found movie {imdb_id} ({title}) with guid format: {guid_format}")
                         return metadata[0]
             
-            # Also check all movies and look for IMDB ID in their GUIDs
-            # This handles cases where Plex stores the IMDB ID differently
+            # Try title search but ONLY accept results that have matching IMDB ID in GUIDs
             if title:
+                logger.debug(f"Trying title search for {title} ({imdb_id}) with IMDB ID verification")
                 response = self.session.get(
-                    f'{self.url}/library/sections/{library_key}/all'
+                    f'{self.url}/library/sections/{library_key}/all',
+                    params={'title': title}
                 )
                 if response.ok:
                     data = response.json()
-                    all_movies = data.get('MediaContainer', {}).get('Metadata', [])
-                    for movie in all_movies:
-                        # Check if this movie has the IMDB ID in any of its GUIDs
-                        guids = movie.get('Guid', [])
-                        for guid in guids:
-                            guid_id = guid.get('id', '')
-                            if imdb_id in guid_id:
-                                logger.debug(f"Found movie {title} ({imdb_id}) by scanning all GUIDs")
-                                return movie
+                    candidates = data.get('MediaContainer', {}).get('Metadata', [])
+                    
+                    for candidate in candidates:
+                        # Check all GUIDs for this movie
+                        guids = candidate.get('Guid', [])
+                        if guids:
+                            for guid_obj in guids:
+                                guid_id = guid_obj.get('id', '')
+                                # Check if IMDB ID appears in any GUID
+                                if imdb_id in guid_id.lower():
+                                    logger.debug(f"Found and verified movie {title} ({imdb_id}) via title search")
+                                    return candidate
             
             logger.debug(f"Movie not found in Plex: {imdb_id} ({title})")
             return None
@@ -720,6 +746,15 @@ class SundanceSync:
             logger.info(f"Found {len(movies_to_add)} movies to add to Radarr")
             
             for movie in movies_to_add:
+                # First check if movie already exists in Radarr
+                existing_movie = self.radarr.get_movie_by_imdb(movie['imdb_id'])
+                if existing_movie:
+                    radarr_id = existing_movie.get('id', 0)
+                    self.db.mark_added_to_radarr(movie['imdb_id'], radarr_id)
+                    logger.info(f"Movie '{movie['title']}' already exists in Radarr (ID: {radarr_id}), marked in database")
+                    continue
+                
+                # Movie doesn't exist, try to add it
                 movie_data = self.radarr.search_movie(movie['imdb_id'])
                 if movie_data:
                     result = self.radarr.add_movie(
@@ -729,8 +764,11 @@ class SundanceSync:
                     )
                     if result:
                         radarr_id = result.get('id', 0)
-                        self.db.mark_added_to_radarr(movie['imdb_id'], radarr_id)
-                        logger.info(f"Added '{movie['title']}' to Radarr")
+                        if radarr_id:
+                            self.db.mark_added_to_radarr(movie['imdb_id'], radarr_id)
+                            logger.info(f"Added '{movie['title']}' to Radarr (ID: {radarr_id})")
+                        else:
+                            logger.warning(f"Added '{movie['title']}' to Radarr but no ID returned")
                     time.sleep(1)  # Rate limiting
                 else:
                     logger.warning(f"Could not find movie data for {movie['imdb_id']}")
