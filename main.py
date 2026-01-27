@@ -745,33 +745,47 @@ class SundanceSync:
             
             logger.info(f"Found {len(movies_to_add)} movies to add to Radarr")
             
-            for movie in movies_to_add:
-                # First check if movie already exists in Radarr
-                existing_movie = self.radarr.get_movie_by_imdb(movie['imdb_id'])
-                if existing_movie:
-                    radarr_id = existing_movie.get('id', 0)
-                    self.db.mark_added_to_radarr(movie['imdb_id'], radarr_id)
-                    logger.info(f"Movie '{movie['title']}' already exists in Radarr (ID: {radarr_id}), marked in database")
-                    continue
+            if movies_to_add:
+                # Fetch all Radarr movies once for efficient lookup
+                logger.info("Fetching existing Radarr library for comparison...")
+                try:
+                    response = self.radarr.session.get(f'{self.radarr.url}/api/v3/movie')
+                    response.raise_for_status()
+                    radarr_movies = response.json()
+                    # Build IMDB ID lookup dictionary
+                    radarr_lookup = {movie.get('imdbId'): movie for movie in radarr_movies if movie.get('imdbId')}
+                    logger.info(f"Loaded {len(radarr_lookup)} existing movies from Radarr")
+                except Exception as e:
+                    logger.error(f"Error fetching Radarr library: {str(e)}")
+                    radarr_lookup = {}
                 
-                # Movie doesn't exist, try to add it
-                movie_data = self.radarr.search_movie(movie['imdb_id'])
-                if movie_data:
-                    result = self.radarr.add_movie(
-                        movie_data,
-                        self.radarr_root_folder,
-                        self.radarr_quality_profile
-                    )
-                    if result:
-                        radarr_id = result.get('id', 0)
-                        if radarr_id:
-                            self.db.mark_added_to_radarr(movie['imdb_id'], radarr_id)
-                            logger.info(f"Added '{movie['title']}' to Radarr (ID: {radarr_id})")
-                        else:
-                            logger.warning(f"Added '{movie['title']}' to Radarr but no ID returned")
-                    time.sleep(1)  # Rate limiting
-                else:
-                    logger.warning(f"Could not find movie data for {movie['imdb_id']}")
+                for movie in movies_to_add:
+                    # Check if movie already exists using the lookup dictionary
+                    existing_movie = radarr_lookup.get(movie['imdb_id'])
+                    if existing_movie:
+                        radarr_id = existing_movie.get('id', 0)
+                        self.db.mark_added_to_radarr(movie['imdb_id'], radarr_id)
+                        logger.info(f"Movie '{movie['title']}' already exists in Radarr (ID: {radarr_id}), marked in database")
+                        continue
+                    
+                    # Movie doesn't exist, try to add it
+                    movie_data = self.radarr.search_movie(movie['imdb_id'])
+                    if movie_data:
+                        result = self.radarr.add_movie(
+                            movie_data,
+                            self.radarr_root_folder,
+                            self.radarr_quality_profile
+                        )
+                        if result:
+                            radarr_id = result.get('id', 0)
+                            if radarr_id:
+                                self.db.mark_added_to_radarr(movie['imdb_id'], radarr_id)
+                                logger.info(f"Added '{movie['title']}' to Radarr (ID: {radarr_id})")
+                            else:
+                                logger.warning(f"Added '{movie['title']}' to Radarr but no ID returned")
+                        time.sleep(1)  # Rate limiting
+                    else:
+                        logger.warning(f"Could not find movie data for {movie['imdb_id']}")
         else:
             logger.warning("Radarr not configured, skipping movie additions")
         
