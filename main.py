@@ -377,28 +377,30 @@ class IMDBScraper:
                 # Default to current year if not found
                 year = datetime.now().year
             
-            # Try to extract category from description or note in the list item
+            # Try to extract category from various locations
             category = None
-            # Look for description text that might contain category info
-            desc_elem = item.find('div', class_='ipc-html-content-inner-div')
-            if not desc_elem:
-                desc_elem = item.find('div', class_='ipc-list-card__content')
             
-            if desc_elem:
-                desc_text = desc_elem.get_text().lower()
-                # Check for category keywords in description
-                if 'legacy' in desc_text:
-                    category = 'Legacy'
-                elif 'documentary' in desc_text or 'doc' in desc_text:
-                    category = 'Documentary'
-                elif 'premiere' in desc_text or 'premières' in desc_text:
-                    category = 'Premieres'
-                elif 'midnight' in desc_text:
-                    category = 'Midnight'
-                elif 'next' in desc_text:
-                    category = 'NEXT'
-                elif 'short' in desc_text:
-                    category = 'Shorts'
+            # Check all text content in the item for category keywords
+            item_text = item.get_text().lower()
+            
+            # Look for explicit Sundance category mentions
+            if 'legacy' in item_text or 'sundance legacy' in item_text:
+                category = 'Legacy'
+            elif 'u.s. documentary' in item_text or 'world documentary' in item_text or 'documentary competition' in item_text:
+                category = 'Documentary'
+            elif 'u.s. dramatic' in item_text or 'world dramatic' in item_text or 'dramatic competition' in item_text:
+                category = 'Dramatic'
+            elif 'premiere' in item_text or 'premières' in item_text:
+                category = 'Premieres'
+            elif 'midnight' in item_text:
+                category = 'Midnight'
+            elif 'next' in item_text and 'sundance' in item_text:
+                category = 'NEXT'
+            elif 'short film' in item_text or 'short' in item_text:
+                category = 'Shorts'
+            
+            # Log the full item text for debugging (first 200 chars)
+            logger.debug(f"Movie: {title} - Item text preview: {item_text[:200]}")
             
             return {
                 'imdb_id': imdb_id,
