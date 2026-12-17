@@ -4,24 +4,29 @@ Sundance Film Festival Collection Sync
 Scrapes IMDB Sundance lists and syncs to Radarr and Plex
 """
 
+import csv
 import os
 import sys
+import tempfile
 import time
 import logging
 import requests
 import sqlite3
 import schedule
 from bs4 import BeautifulSoup
+from contextlib import closing
 from datetime import datetime
+from pathlib import Path
 from typing import List, Dict, Optional
 import re
 from selenium import webdriver
+from selenium.common.exceptions import TimeoutException, WebDriverException
 from selenium.webdriver.chrome.service import Service
 from selenium.webdriver.chrome.options import Options
 from selenium.webdriver.common.by import By
 from selenium.webdriver.support.ui import WebDriverWait
-from selenium.webdriver.support import expected_conditions as EC
 from webdriver_manager.chrome import ChromeDriverManager
+from sundance import fetch_lineup, match_film
 
 # Configure logging - output to stdout for Docker logs
 logging.basicConfig(
@@ -34,23 +39,64 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 
+def eligible_category(category):
+    category = category.casefold()
+    return category not in {"special screenings", "episodic"} and "short" not in category
+
+
+def configured_db_path() -> Path:
+    """Honor DB_PATH without abandoning an accessible legacy database."""
+    legacy = Path("sundance.db").resolve()
+    target = Path(os.getenv("DB_PATH") or "sundance.db").resolve()
+    if target != legacy and not target.exists() and legacy.is_file():
+        # Publish only a complete SQLite snapshot, and never replace an existing target.
+        with tempfile.TemporaryDirectory(dir=target.parent) as temp_dir:
+            snapshot = Path(temp_dir) / "sundance.db"
+            with (
+                closing(sqlite3.connect(legacy.as_uri() + "?mode=ro", uri=True)) as source,
+                closing(sqlite3.connect(snapshot)) as destination,
+            ):
+                source.backup(destination)
+            try:
+                os.link(snapshot, target)
+            except FileExistsError:
+                pass
+            else:
+                logger.info("Migrated legacy database from %s to %s", legacy, target)
+    return target
+
+
 class Database:
     """Handle SQLite database operations"""
     
-    def __init__(self, db_path: str = "sundance.db"):
+    def __init__(self, db_path: str | Path = "sundance.db"):
         self.db_path = db_path
         self.init_db()
     
     def init_db(self):
-        """Initialize database schema"""
-        conn = sqlite3.connect(self.db_path)
-        cursor = conn.cursor()
-        
-        # Create movies table
+        """Create the schema or migrate existing IMDb-keyed rows atomically."""
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            self._init_schema(conn)
+        logger.info("Database initialized at %s", self.db_path)
+
+    @staticmethod
+    def _init_schema(cursor):
+        movie_columns = {row[1] for row in cursor.execute("PRAGMA table_info(movies)")}
+        migrate = bool(movie_columns) and "tmdb_id" not in movie_columns
+        old_matches = migrate and cursor.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sundance_matches'"
+        ).fetchone()
+        if old_matches:
+            cursor.execute("ALTER TABLE sundance_matches RENAME TO old_sundance_matches")
+        if migrate:
+            cursor.execute("ALTER TABLE movies RENAME TO old_movies")
+
         cursor.execute('''
             CREATE TABLE IF NOT EXISTS movies (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
-                imdb_id TEXT UNIQUE NOT NULL,
+                imdb_id TEXT UNIQUE,
+                tmdb_id INTEGER UNIQUE CHECK (tmdb_id > 0),
                 title TEXT NOT NULL,
                 year INTEGER NOT NULL,
                 category TEXT NOT NULL,
@@ -59,7 +105,8 @@ class Database:
                 added_to_radarr BOOLEAN DEFAULT 0,
                 added_to_plex BOOLEAN DEFAULT 0,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                CHECK (imdb_id IS NOT NULL OR tmdb_id IS NOT NULL)
             )
         ''')
         
@@ -85,29 +132,96 @@ class Database:
                 errors TEXT
             )
         ''')
-        
-        conn.commit()
-        conn.close()
-        logger.info("Database initialized successfully")
-    
-    def add_movie(self, imdb_id: str, title: str, year: int, category: str, festival_year: int):
-        """Add or update a movie in the database"""
-        conn = sqlite3.connect(self.db_path)
-        cursor = conn.cursor()
-        
+
         cursor.execute('''
-            INSERT INTO movies (imdb_id, title, year, category, festival_year, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?)
-            ON CONFLICT(imdb_id) DO UPDATE SET
-                title = excluded.title,
-                year = excluded.year,
-                category = excluded.category,
-                festival_year = excluded.festival_year,
-                updated_at = excluded.updated_at
-        ''', (imdb_id, title, year, category, festival_year, datetime.now()))
+            CREATE TABLE IF NOT EXISTS sundance_matches (
+                festival_year INTEGER NOT NULL,
+                lineup_title TEXT NOT NULL,
+                category TEXT NOT NULL,
+                movie_id INTEGER NOT NULL REFERENCES movies(id),
+                PRIMARY KEY (festival_year, lineup_title, category)
+            )
+        ''')
         
-        conn.commit()
-        conn.close()
+        if migrate:
+            columns = ("id, imdb_id, title, year, category, festival_year, radarr_id, "
+                       "added_to_radarr, added_to_plex, created_at, updated_at")
+            cursor.execute(f"INSERT INTO movies ({columns}) SELECT {columns} FROM old_movies")
+            if old_matches:
+                cursor.execute('''
+                    INSERT INTO sundance_matches (festival_year, lineup_title, category, movie_id)
+                    SELECT s.festival_year, s.lineup_title, s.category, m.id
+                    FROM old_sundance_matches AS s JOIN movies AS m ON m.imdb_id = s.imdb_id
+                ''')
+                cursor.execute("DROP TABLE old_sundance_matches")
+            cursor.execute("DROP TABLE old_movies")
+    
+    def add_movie(self, imdb_id: str | None, title: str, year: int, category: str, festival_year: int,
+                  lineup_title: str | None = None, tmdb_id: int | None = None):
+        """Add or update a movie in the database"""
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
+            conn.row_factory = sqlite3.Row
+            conn.execute("BEGIN IMMEDIATE")
+            by_tmdb = conn.execute("SELECT * FROM movies WHERE tmdb_id = ?", (tmdb_id,)).fetchone()
+            by_imdb = conn.execute("SELECT * FROM movies WHERE imdb_id = ?", (imdb_id,)).fetchone()
+            if by_imdb and tmdb_id and by_imdb["tmdb_id"] not in (None, tmdb_id):
+                logger.warning("Ignoring conflicting IMDb ID %s for TMDb %s", imdb_id, tmdb_id)
+                imdb_id, by_imdb = None, None
+            if by_tmdb and imdb_id and by_tmdb["imdb_id"] not in (None, imdb_id):
+                logger.warning("Keeping existing IMDb ID for TMDb %s", tmdb_id)
+                imdb_id, by_imdb = None, None
+
+            existing = by_tmdb or by_imdb
+            now = datetime.now().isoformat(" ")
+            if existing:
+                movie_id = existing["id"]
+                if by_tmdb and by_imdb and by_tmdb["id"] != by_imdb["id"]:
+                    # The providers now link two previously separate records. Preserve
+                    # both the legacy membership and any official lineup bindings.
+                    conn.execute('''
+                        INSERT OR IGNORE INTO sundance_matches
+                        (festival_year, lineup_title, category, movie_id)
+                        SELECT ?, ?, ?, ?
+                        WHERE NOT EXISTS (
+                            SELECT 1 FROM sundance_matches WHERE movie_id = ? AND festival_year = ?
+                        )
+                    ''', (by_imdb["festival_year"], by_imdb["title"], by_imdb["category"], movie_id,
+                          by_imdb["id"], by_imdb["festival_year"]))
+                    conn.execute("UPDATE sundance_matches SET movie_id = ? WHERE movie_id = ?",
+                                 (movie_id, by_imdb["id"]))
+                    conn.execute("DELETE FROM movies WHERE id = ?", (by_imdb["id"],))
+                    conn.execute('''
+                        UPDATE movies SET radarr_id = COALESCE(radarr_id, ?),
+                        added_to_radarr = added_to_radarr OR ?, added_to_plex = added_to_plex OR ?
+                        WHERE id = ?
+                    ''', (by_imdb["radarr_id"], by_imdb["added_to_radarr"], by_imdb["added_to_plex"], movie_id))
+                conn.execute('''
+                    UPDATE movies SET imdb_id = COALESCE(?, imdb_id), tmdb_id = COALESCE(?, tmdb_id),
+                        title = ?, year = ?, updated_at = ?,
+                        category = CASE WHEN ? IS NULL THEN ? ELSE category END,
+                        festival_year = CASE WHEN ? IS NULL THEN ? ELSE festival_year END
+                    WHERE id = ?
+                ''', (imdb_id, tmdb_id, title, year, now, lineup_title, category, lineup_title, festival_year, movie_id))
+            else:
+                movie_id = conn.execute('''
+                    INSERT INTO movies (imdb_id, tmdb_id, title, year, category, festival_year, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                ''', (imdb_id, tmdb_id, title, year, category, festival_year, now)).lastrowid
+
+            if lineup_title is not None:
+                conn.execute('''
+                    INSERT INTO sundance_matches (festival_year, lineup_title, category, movie_id)
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT(festival_year, lineup_title, category) DO UPDATE SET movie_id = excluded.movie_id
+                ''', (festival_year, lineup_title, category, movie_id))
+
+    def get_lineup_match(self, festival_year, lineup_title, category):
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            return conn.execute('''
+                SELECT m.tmdb_id, m.imdb_id, m.title, m.year
+                FROM sundance_matches AS s JOIN movies AS m ON m.id = s.movie_id
+                WHERE s.festival_year = ? AND s.lineup_title = ? AND s.category = ?
+            ''', (festival_year, lineup_title, category)).fetchone()
     
     def get_movies_not_in_radarr(self) -> List[Dict]:
         """Get movies not yet added to Radarr"""
@@ -116,14 +230,19 @@ class Database:
         cursor = conn.cursor()
         
         cursor.execute('''
-            SELECT * FROM movies WHERE added_to_radarr = 0
+            SELECT m.*, EXISTS (
+                SELECT 1 FROM sundance_matches AS s WHERE s.movie_id = m.id
+                AND lower(s.category) NOT IN ('special screenings', 'episodic')
+                AND lower(s.category) NOT LIKE '%short%'
+            ) AS has_sundance_match
+            FROM movies AS m WHERE added_to_radarr = 0
         ''')
         
         movies = [dict(row) for row in cursor.fetchall()]
         conn.close()
         return movies
     
-    def mark_added_to_radarr(self, imdb_id: str, radarr_id: int):
+    def mark_added_to_radarr(self, movie_id: int | str, radarr_id: int):
         """Mark a movie as added to Radarr"""
         conn = sqlite3.connect(self.db_path)
         cursor = conn.cursor()
@@ -131,8 +250,8 @@ class Database:
         cursor.execute('''
             UPDATE movies 
             SET added_to_radarr = 1, radarr_id = ?, updated_at = ?
-            WHERE imdb_id = ?
-        ''', (radarr_id, datetime.now(), imdb_id))
+            WHERE id = ? OR imdb_id = ?
+        ''', (radarr_id, datetime.now().isoformat(" "), movie_id, movie_id))
         
         conn.commit()
         conn.close()
@@ -144,8 +263,13 @@ class Database:
         cursor = conn.cursor()
         
         cursor.execute('''
-            SELECT DISTINCT festival_year, category
-            FROM movies
+            SELECT festival_year, category FROM sundance_matches
+            UNION
+            SELECT m.festival_year, m.category FROM movies AS m
+            WHERE NOT EXISTS (
+                SELECT 1 FROM sundance_matches AS s
+                WHERE s.movie_id = m.id AND s.festival_year = m.festival_year
+            )
             ORDER BY festival_year DESC, category
         ''')
         
@@ -160,24 +284,75 @@ class Database:
         cursor = conn.cursor()
         
         cursor.execute('''
-            SELECT * FROM movies 
-            WHERE festival_year = ? AND category = ?
-        ''', (festival_year, category))
+            SELECT m.* FROM movies AS m
+            WHERE m.id IN (
+                SELECT s.movie_id FROM sundance_matches AS s
+                WHERE s.festival_year = :year AND s.category = :category
+            ) OR (
+                m.festival_year = :year AND m.category = :category AND NOT EXISTS (
+                    SELECT 1 FROM sundance_matches AS s
+                    WHERE s.movie_id = m.id AND s.festival_year = m.festival_year
+                )
+            )
+        ''', {"year": festival_year, "category": category})
         
         movies = [dict(row) for row in cursor.fetchall()]
         conn.close()
         return movies
 
 
+class IMDbListError(ValueError):
+    """An IMDb list could not be refreshed."""
+
+
 class IMDBScraper:
-    """Scrape IMDB Sundance lists"""
-    
-    def __init__(self):
-        self.session = requests.Session()
-        self.session.headers.update({
-            'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36'
-        })
-    
+    """Read IMDb Sundance lists from the website or a saved CSV export."""
+
+    @staticmethod
+    def _check_for_challenge(text):
+        if "confirm you are human" in text.casefold().replace("’", "'"):
+            raise IMDbListError("IMDb returned a human-verification page")
+
+    def _wait_for_items(self, driver):
+        self._check_for_challenge(driver.title)
+        for heading in driver.find_elements(By.TAG_NAME, "h1"):
+            self._check_for_challenge(heading.text)
+        return driver.find_elements(By.CSS_SELECTOR, "li.ipc-metadata-list-summary-item, div.list-item")
+
+    def read_export(self, path: str) -> tuple[str, int, List[Dict]]:
+        """Read an IMDb title list export; its filename supplies the list title."""
+        list_title = Path(path).stem
+        year_match = re.search(r"\b20\d{2}\b", list_title)
+        if not year_match:
+            raise IMDbListError("CSV filename must include the four-digit festival year")
+        festival_year = int(year_match.group())
+        category = self._extract_category_from_title(list_title)
+        movies = []
+        with open(path, newline="", encoding="utf-8-sig") as file:
+            rows = csv.DictReader(file, strict=True)
+            if not {"Const", "Title", "Year"}.issubset(rows.fieldnames or []):
+                raise IMDbListError("expected IMDb CSV columns Const, Title, and Year")
+            for row in rows:
+                imdb_id = (row["Const"] or "").strip()
+                title = (row["Title"] or "").strip()
+                year = (row["Year"] or "").strip()
+                if not re.fullmatch(r"tt\d+", imdb_id) or not title or (year and not re.fullmatch(r"\d{4}", year)):
+                    raise IMDbListError(f"invalid movie on CSV line {rows.line_num}")
+                category_note = (row.get("Category") or "").strip()
+                movie_category = self._extract_item_category(
+                    f"Category: {category_note}\n{row.get('Description') or ''}"
+                    if category_note else row.get("Description") or ""
+                )
+                movies.append({
+                    "imdb_id": imdb_id,
+                    "title": title,
+                    "year": int(year) if year else datetime.now().year,
+                    "category": movie_category or category,
+                })
+        if not movies:
+            raise IMDbListError("CSV export contained no movies")
+        return category, festival_year, movies
+
     def scrape_list(self, list_url: str) -> tuple[str, int, List[Dict]]:
         """
         Scrape an IMDB list and return category, festival year, and movies
@@ -205,7 +380,7 @@ class IMDBScraper:
                 # Try system chromedriver first (from chromium-driver package)
                 service = Service('/usr/bin/chromedriver')
                 driver = webdriver.Chrome(service=service, options=chrome_options)
-            except:
+            except WebDriverException:
                 # Fall back to webdriver-manager
                 service = Service(ChromeDriverManager().install())
                 driver = webdriver.Chrome(service=service, options=chrome_options)
@@ -216,15 +391,10 @@ class IMDBScraper:
             
             # Wait for the page to load completely
             logger.info("Waiting for page content to load...")
-            time.sleep(3)  # Initial wait for JavaScript to start
-            
-            # Wait for list items to be present
             try:
-                WebDriverWait(driver, 10).until(
-                    EC.presence_of_element_located((By.CSS_SELECTOR, "li.ipc-metadata-list-summary-item"))
-                )
-            except:
-                logger.warning("Timeout waiting for list items, proceeding anyway...")
+                WebDriverWait(driver, 13).until(self._wait_for_items)
+            except TimeoutException as exc:
+                raise IMDbListError("timed out waiting for IMDb list items") from exc
             
             # Scroll to load all items (in case of lazy loading)
             logger.info("Scrolling to load all content...")
@@ -255,7 +425,8 @@ class IMDBScraper:
             if not list_title:
                 list_title = soup.find('h1')
             
-            title_text = list_title.get_text() if list_title else ""
+            title_text = list_title.get_text(" ", strip=True) if list_title else ""
+            self._check_for_challenge(title_text)
             logger.info(f"List title: {title_text}")
             
             festival_year = self._extract_year_from_title(title_text, list_url)
@@ -280,6 +451,8 @@ class IMDBScraper:
                         movie['category'] = category
                     all_movies.append(movie)
             
+            if not all_movies:
+                raise IMDbListError("IMDb page contained no parseable list items")
             logger.info(f"Successfully extracted {len(all_movies)} movies from list")
             
             # Count categories
@@ -292,13 +465,13 @@ class IMDBScraper:
             
             return category, festival_year, all_movies
             
-        except Exception as e:
-            logger.error(f"Error scraping list {list_url}: {str(e)}", exc_info=True)
-            return "Unknown", datetime.now().year, []
         finally:
             if driver:
-                driver.quit()
-                logger.info("Browser closed")
+                try:
+                    driver.quit()
+                    logger.info("Browser closed")
+                except WebDriverException as exc:
+                    logger.warning("Unable to close IMDb browser: %s", exc)
     
     def _extract_year_from_title(self, title: str, url: str) -> int:
         """Extract year from title or URL"""
@@ -325,6 +498,10 @@ class IMDBScraper:
         # Common Sundance categories
         if 'legacy' in title_lower:
             return 'Legacy'
+        elif 'episodic' in title_lower:
+            return 'Episodic'
+        elif 'special screening' in title_lower:
+            return 'Special Screenings'
         elif 'documentary' in title_lower or 'doc' in title_lower:
             return 'Documentary'
         elif 'premiere' in title_lower or 'premières' in title_lower:
@@ -377,61 +554,7 @@ class IMDBScraper:
                 # Default to current year if not found
                 year = datetime.now().year
             
-            # Try to extract category from various locations
-            category = None
-            
-            # Check all text content in the item for category keywords
             item_text = item.get_text()
-            
-            # Look for explicit "Category: " label in the text
-            category_match = re.search(r'Category:\s*(.+?)(?:\n|$)', item_text, re.IGNORECASE)
-            if category_match:
-                category_text = category_match.group(1).strip().lower()
-                logger.debug(f"Found category label: {category_text}")
-                
-                # Map the category text to our categories
-                if 'legacy' in category_text or 'sundance legacy' in category_text:
-                    category = 'Legacy'
-                elif 'episodic' in category_text or 'series' in category_text:
-                    category = 'Episodic'
-                elif 'special screening' in category_text:
-                    category = 'Special Screenings'
-                elif 'short' in category_text:
-                    category = 'Shorts'
-                elif 'documentary' in category_text:
-                    category = 'Documentary'
-                elif 'dramatic' in category_text:
-                    category = 'Dramatic'
-                elif 'next' in category_text:
-                    category = 'NEXT'
-                elif 'premiere' in category_text or 'premières' in category_text:
-                    category = 'Premieres'
-                elif 'midnight' in category_text:
-                    category = 'Midnight'
-            
-            # If no explicit category found, fall back to searching in all text
-            if not category:
-                item_text_lower = item_text.lower()
-                
-                if 'legacy' in item_text_lower or 'sundance legacy' in item_text_lower:
-                    category = 'Legacy'
-                elif 'episodic' in item_text_lower or 'series' in item_text_lower:
-                    category = 'Episodic'
-                elif 'special screening' in item_text_lower or 'special screenings' in item_text_lower:
-                    category = 'Special Screenings'
-                elif 'short film' in item_text_lower or 'shorts program' in item_text_lower or 'short' in item_text_lower:
-                    category = 'Shorts'
-                elif 'u.s. documentary' in item_text_lower or 'world documentary' in item_text_lower or 'documentary competition' in item_text_lower:
-                    category = 'Documentary'
-                elif 'u.s. dramatic' in item_text_lower or 'world dramatic' in item_text_lower or 'dramatic competition' in item_text_lower:
-                    category = 'Dramatic'
-                elif 'next' in item_text_lower or 'next program' in item_text_lower or 'next section' in item_text_lower:
-                    category = 'NEXT'
-                elif 'premiere' in item_text_lower or 'premières' in item_text_lower:
-                    category = 'Premieres'
-                elif 'midnight' in item_text_lower:
-                    category = 'Midnight'
-            
             # Log the full item text for debugging (first 200 chars)
             logger.debug(f"Movie: {title} - Item text preview: {item_text[:200]}")
             
@@ -439,12 +562,42 @@ class IMDBScraper:
                 'imdb_id': imdb_id,
                 'title': title,
                 'year': year,
-                'category': category  # May be None if not detected
+                'category': self._extract_item_category(item_text)
             }
             
         except Exception as e:
             logger.error(f"Error extracting movie from item: {str(e)}")
             return None
+
+    @staticmethod
+    def _extract_item_category(item_text: str) -> Optional[str]:
+        category_match = re.search(r'Category:\s*(.+?)(?:\n|$)', item_text, re.IGNORECASE)
+        if category_match:
+            category_text = category_match.group(1).strip().lower()
+            for label, category in (
+                ('legacy', 'Legacy'), ('episodic', 'Episodic'), ('series', 'Episodic'),
+                ('special screening', 'Special Screenings'), ('short', 'Shorts'),
+                ('documentary', 'Documentary'), ('dramatic', 'Dramatic'), ('next', 'NEXT'),
+                ('premiere', 'Premieres'), ('premières', 'Premieres'), ('midnight', 'Midnight'),
+            ):
+                if label in category_text:
+                    return category
+
+        text = item_text.lower()
+        for labels, category in (
+            (('legacy',), 'Legacy'),
+            (('episodic', 'series'), 'Episodic'),
+            (('special screening',), 'Special Screenings'),
+            (('short',), 'Shorts'),
+            (('u.s. documentary', 'world documentary', 'documentary competition'), 'Documentary'),
+            (('u.s. dramatic', 'world dramatic', 'dramatic competition'), 'Dramatic'),
+            (('next',), 'NEXT'),
+            (('premiere', 'premières'), 'Premieres'),
+            (('midnight',), 'Midnight'),
+        ):
+            if any(label in text for label in labels):
+                return category
+        return None
 
 
 class RadarrAPI:
@@ -459,17 +612,29 @@ class RadarrAPI:
             'Content-Type': 'application/json'
         })
     
-    def search_movie(self, imdb_id: str) -> Optional[Dict]:
-        """Search for a movie by IMDB ID"""
+    def lookup_title(self, title: str) -> List[Dict]:
+        response = self.session.get(
+            f'{self.url}/api/v3/movie/lookup', params={'term': title}, timeout=15
+        )
+        response.raise_for_status()
+        return response.json()
+
+    def search_movie(self, imdb_id: str | None, *, tmdb_id: int | None = None) -> Optional[Dict]:
+        """Look up a movie by TMDb ID, or by IMDb ID for legacy rows."""
+        provider, external_id = ("tmdb", tmdb_id) if tmdb_id else ("imdb", imdb_id)
         try:
             response = self.session.get(
-                f'{self.url}/api/v3/movie/lookup/imdb',
-                params={'imdbId': imdb_id}
+                f'{self.url}/api/v3/movie/lookup/{provider}',
+                params={f'{provider}Id': external_id},
+                timeout=15
             )
             response.raise_for_status()
-            return response.json()
+            results = response.json()
+            if isinstance(results, dict):
+                results = [results]
+            return next((movie for movie in results if movie.get(f'{provider}Id') == external_id), None)
         except Exception as e:
-            logger.error(f"Error searching for movie {imdb_id}: {str(e)}")
+            logger.error("Error looking up %s movie %s: %s", provider, external_id, e)
             return None
     
     def get_movie_by_imdb(self, imdb_id: str) -> Optional[Dict]:
@@ -510,12 +675,14 @@ class RadarrAPI:
                 if 'already' in str(error).lower():
                     logger.info(f"Movie {movie_data.get('title')} already exists in Radarr")
                     # Try to get the existing movie's ID
-                    imdb_id = movie_data.get('imdbId')
-                    if imdb_id:
-                        existing_movie = self.get_movie_by_imdb(imdb_id)
-                        if existing_movie:
-                            return existing_movie
-                    return movie_data
+                    existing = self.session.get(
+                        f'{self.url}/api/v3/movie',
+                        params={'tmdbId': movie_data['tmdbId']},
+                        timeout=15,
+                    )
+                    existing.raise_for_status()
+                    return next((movie for movie in existing.json()
+                                 if movie.get('tmdbId') == movie_data['tmdbId']), None)
                 else:
                     logger.error(f"Error adding movie: {error}")
                     return None
@@ -569,7 +736,34 @@ class PlexAPI:
                 return section.get('key')
         return None
     
-    def search_movie(self, imdb_id: str, library_key: str, title: str = None, year: int = None) -> Optional[Dict]:
+    def lookup_title(self, library_key: str, title: str) -> List[Dict]:
+        response = self.session.get(
+            f'{self.url}/library/sections/{library_key}/all',
+            params={'title': title, 'includeGuids': 1},
+            timeout=15
+        )
+        response.raise_for_status()
+        candidates = response.json().get('MediaContainer', {}).get('Metadata', [])
+        results = []
+        for movie in candidates:
+            imdb_ids, tmdb_ids = self.external_ids(movie)
+            results.append({
+                **movie,
+                'imdbId': next(iter(imdb_ids)) if len(imdb_ids) == 1 and len(tmdb_ids) <= 1 else None,
+                'tmdbId': next(iter(tmdb_ids)) if len(tmdb_ids) == 1 else None,
+            })
+        return results
+
+    @staticmethod
+    def external_ids(movie):
+        guids = [movie.get('guid')] + [guid.get('id') for guid in movie.get('Guid') or []]
+        imdb_ids = {match[1] for guid in guids if (match := re.search(r'imdb://(tt\d+)(?:\?|$)', guid or ''))}
+        tmdb_ids = {int(match[1]) for guid in guids
+                    if (match := re.search(r'(?:tmdb|themoviedb)://([1-9]\d*)(?:\?|$)', guid or ''))}
+        return imdb_ids, tmdb_ids
+
+    def search_movie(self, imdb_id: str | None, library_key: str, title: str = None, year: int = None,
+                     *, tmdb_id: int | None = None) -> Optional[Dict]:
         """Search for a movie in Plex by title and year"""
         try:
             if not title:
@@ -580,12 +774,23 @@ class PlexAPI:
             logger.debug(f"Searching Plex for: {title} ({year})")
             response = self.session.get(
                 f'{self.url}/library/sections/{library_key}/all',
-                params={'title': title}
+                params={'title': title, 'includeGuids': 1}
             )
             
             if response.ok:
                 data = response.json()
                 candidates = data.get('MediaContainer', {}).get('Metadata', [])
+                with_ids = [(candidate, *self.external_ids(candidate)) for candidate in candidates]
+                for candidate, _, tmdb_ids in with_ids:
+                    if tmdb_id and tmdb_id in tmdb_ids:
+                        return candidate
+                for candidate, imdb_ids, tmdb_ids in with_ids:
+                    if imdb_id in imdb_ids and not (tmdb_id and tmdb_ids):
+                        return candidate
+                # Preserve the old title fallback only for IMDb-only records.
+                if tmdb_id:
+                    return None
+                candidates = [candidate for candidate, imdb_ids, _ in with_ids if not imdb_ids]
                 
                 if not candidates:
                     logger.debug(f"No matches found for title: {title}")
@@ -739,7 +944,7 @@ class SundanceSync:
     """Main application orchestrator"""
     
     def __init__(self):
-        self.db = Database()
+        self.db = Database(configured_db_path())
         self.scraper = IMDBScraper()
         
         # Initialize Radarr
@@ -753,30 +958,82 @@ class SundanceSync:
         self.plex = PlexAPI(plex_url, plex_token) if plex_url and plex_token else None
         
         # Get configuration
-        self.imdb_lists = os.getenv('IMDB_LISTS', '').split(',')
+        self.imdb_lists = [url.strip() for url in os.getenv('IMDB_LISTS', '').split(',') if url.strip()]
+        self.imdb_list_files = [path.strip() for path in os.getenv('IMDB_LIST_FILES', '').split(',') if path.strip()]
+        self.sundance_lineup_urls = [
+            url.strip() for url in os.getenv('SUNDANCE_LINEUP_URLS', '').split(',') if url.strip()
+        ]
         self.radarr_root_folder = os.getenv('RADARR_ROOT_FOLDER', '/movies')
         self.radarr_quality_profile = int(os.getenv('RADARR_QUALITY_PROFILE_ID', '1'))
+
+    def refresh_sundance_lineups(self, lookup):
+        issues = False
+        if self.sundance_lineup_urls and lookup is None:
+            logger.warning("Sundance lineup matching needs Radarr or a Plex movie library")
+            return True
+
+        for url in self.sundance_lineup_urls:
+            try:
+                festival_year, films = fetch_lineup(url)
+            except (ValueError, requests.RequestException) as exc:
+                logger.warning("Could not refresh Sundance lineup %s: %s", url, exc)
+                issues = True
+                continue
+            matched = skipped = unmatched = 0
+            for title, category in films:
+                if not eligible_category(category):
+                    skipped += 1
+                    continue
+                if self.db.get_lineup_match(festival_year, title, category):
+                    matched += 1
+                    continue
+                try:
+                    result = match_film(
+                        title, festival_year, lookup(title), legacy=category == "Legacy",
+                        allow_imdb_only=not self.radarr,
+                    ) if lookup else None
+                except (ValueError, requests.RequestException) as exc:
+                    logger.warning("Sundance metadata lookup failed for %r: %s; deferring remaining unmatched titles", title, exc)
+                    lookup = None
+                    result = None
+                if result is None:
+                    if lookup is not None:
+                        logger.info("No unambiguous metadata match for Sundance %s title %r", festival_year, title)
+                    unmatched += 1
+                    continue
+                tmdb_id, imdb_id, canonical_title, year = result
+                self.db.add_movie(imdb_id, canonical_title, year, category, festival_year,
+                                  lineup_title=title, tmdb_id=tmdb_id)
+                matched += 1
+            logger.info("Sundance %s: %s matched, %s unresolved, %s excluded (%s)",
+                        festival_year, matched, unmatched, skipped, url)
+            issues |= unmatched > 0
+        return issues
     
     def run(self):
         """Run the sync process"""
         logger.info("Starting Sundance sync process...")
         
-        if not self.imdb_lists or not self.imdb_lists[0]:
-            logger.error("No IMDB lists configured. Set IMDB_LISTS environment variable.")
-            return
-        
-        # Step 1: Scrape IMDB lists
-        logger.info("Step 1: Scraping IMDB lists...")
-        for list_url in self.imdb_lists:
-            list_url = list_url.strip()
-            if not list_url:
+        # Step 1: Refresh list data. A failed refresh must not stop cached movies
+        # from being matched after Plex has scanned newly downloaded files.
+        logger.info("Step 1: Refreshing Sundance and IMDb sources...")
+        sources = [(path, self.scraper.read_export) for path in self.imdb_list_files]
+        sources.extend((url, self.scraper.scrape_list) for url in self.imdb_lists)
+        failed_sources = 0
+        if not sources and not self.sundance_lineup_urls:
+            logger.info("No lineup sources configured; using saved movies only")
+        for index, (source, read_list) in enumerate(sources):
+            if index > len(self.imdb_list_files):
+                time.sleep(2)  # Space out website requests, including failed ones.
+            try:
+                category, festival_year, movies = read_list(source)
+            except Exception as exc:
+                failed_sources += 1
+                logger.warning("Could not refresh IMDb source %s: %s", source, exc)
                 continue
-            
-            category, festival_year, movies = self.scraper.scrape_list(list_url)
-            
             for movie in movies:
                 # Use movie-specific category if available, otherwise use list category
-                movie_category = movie.get('category', category)
+                movie_category = movie.get('category') or category
                 self.db.add_movie(
                     imdb_id=movie['imdb_id'],
                     title=movie['title'],
@@ -785,8 +1042,19 @@ class SundanceSync:
                     festival_year=festival_year
                 )
             
-            logger.info(f"Added {len(movies)} movies from {category} {festival_year}")
-            time.sleep(2)  # Be nice to IMDB
+            logger.info("Saved %s movies from %s (%s %s)", len(movies), source, category, festival_year)
+        if failed_sources:
+            logger.warning("IMDb refresh failed for %s of %s sources; continuing with saved movie data",
+                           failed_sources, len(sources))
+
+        library_key = self.plex.find_movie_library() if self.plex else None
+        lineup_lookup = None
+        if self.radarr:
+            lineup_lookup = self.radarr.lookup_title
+        elif self.plex and library_key:
+            def lineup_lookup(title):
+                return self.plex.lookup_title(library_key, title)
+        lineup_issues = self.refresh_sundance_lineups(lineup_lookup)
         
         # Step 2: Add movies to Radarr
         if self.radarr:
@@ -794,10 +1062,9 @@ class SundanceSync:
             movies_to_add = self.db.get_movies_not_in_radarr()
             
             # Filter out excluded categories (shorts, special screenings, episodic, etc.)
-            excluded_categories = ['special screenings', 'episodic', 'shorts']
             movies_to_add = [
                 m for m in movies_to_add 
-                if m['category'].lower() not in excluded_categories and 'short' not in m['category'].lower()
+                if m['has_sundance_match'] or eligible_category(m['category'])
             ]
             
             logger.info(f"Found {len(movies_to_add)} movies to add to Radarr (excluding Shorts, Special Screenings, and Episodic)")
@@ -809,24 +1076,24 @@ class SundanceSync:
                     response = self.radarr.session.get(f'{self.radarr.url}/api/v3/movie')
                     response.raise_for_status()
                     radarr_movies = response.json()
-                    # Build IMDB ID lookup dictionary
-                    radarr_lookup = {movie.get('imdbId'): movie for movie in radarr_movies if movie.get('imdbId')}
-                    logger.info(f"Loaded {len(radarr_lookup)} existing movies from Radarr")
+                    radarr_by_tmdb = {movie['tmdbId']: movie for movie in radarr_movies if movie.get('tmdbId')}
+                    radarr_by_imdb = {movie['imdbId']: movie for movie in radarr_movies if movie.get('imdbId')}
+                    logger.info(f"Loaded {len(radarr_movies)} existing movies from Radarr")
                 except Exception as e:
                     logger.error(f"Error fetching Radarr library: {str(e)}")
-                    radarr_lookup = {}
+                    radarr_by_tmdb, radarr_by_imdb = {}, {}
                 
                 for movie in movies_to_add:
-                    # Check if movie already exists using the lookup dictionary
-                    existing_movie = radarr_lookup.get(movie['imdb_id'])
+                    tmdb_id, imdb_id = movie['tmdb_id'], movie['imdb_id']
+                    existing_movie = radarr_by_tmdb.get(tmdb_id) if tmdb_id else radarr_by_imdb.get(imdb_id)
                     if existing_movie:
                         radarr_id = existing_movie.get('id', 0)
-                        self.db.mark_added_to_radarr(movie['imdb_id'], radarr_id)
+                        self.db.mark_added_to_radarr(movie['id'], radarr_id)
                         logger.info(f"Movie '{movie['title']}' already exists in Radarr (ID: {radarr_id}), marked in database")
                         continue
                     
                     # Movie doesn't exist, try to add it
-                    movie_data = self.radarr.search_movie(movie['imdb_id'])
+                    movie_data = self.radarr.search_movie(imdb_id, tmdb_id=tmdb_id)
                     if movie_data:
                         result = self.radarr.add_movie(
                             movie_data,
@@ -836,32 +1103,39 @@ class SundanceSync:
                         if result:
                             radarr_id = result.get('id', 0)
                             if radarr_id:
-                                self.db.mark_added_to_radarr(movie['imdb_id'], radarr_id)
+                                self.db.mark_added_to_radarr(movie['id'], radarr_id)
+                                if result.get("tmdbId"):
+                                    radarr_by_tmdb[result["tmdbId"]] = result
+                                if result.get("imdbId"):
+                                    radarr_by_imdb[result["imdbId"]] = result
                                 logger.info(f"Added '{movie['title']}' to Radarr (ID: {radarr_id})")
                             else:
                                 logger.warning(f"Added '{movie['title']}' to Radarr but no ID returned")
                         time.sleep(1)  # Rate limiting
                     else:
-                        logger.warning(f"Could not find movie data for {movie['imdb_id']}")
+                        logger.warning("Could not find Radarr metadata for %s (%s)",
+                                       movie['title'], tmdb_id or imdb_id)
         else:
             logger.warning("Radarr not configured, skipping movie additions")
         
         # Step 3: Create Plex collections
         if self.plex:
             logger.info("Step 3: Creating Plex collections...")
-            library_key = self.plex.find_movie_library()
             
             if library_key:
                 collections = self.db.get_collections()
                 
                 # Filter out excluded categories (shorts, special screenings, episodic, etc.)
-                excluded_categories = ['special screenings', 'episodic', 'shorts']
                 collections = [
                     c for c in collections 
-                    if c['category'].lower() not in excluded_categories and 'short' not in c['category'].lower()
+                    if eligible_category(c['category'])
                 ]
                 
-                logger.info(f"Creating {len(collections)} collections in Plex (excluding Shorts, Special Screenings, and Episodic)")
+                logger.info("Reconciling %s Plex collections from saved movie data (excluding Shorts, Special Screenings, and Episodic)",
+                            len(collections))
+                if not collections:
+                    logger.warning("No eligible Sundance movies in %s. Restore the saved database or configure a Sundance lineup or IMDb source.",
+                                   self.db.db_path)
                 
                 for collection in collections:
                     festival_year = collection['festival_year']
@@ -878,9 +1152,10 @@ class SundanceSync:
                             movie['imdb_id'], 
                             library_key, 
                             movie['title'],
-                            movie['year']
+                            movie['year'],
+                            tmdb_id=movie['tmdb_id'],
                         )
-                        if plex_movie:
+                        if plex_movie and plex_movie.get('ratingKey'):
                             plex_title = plex_movie.get('title')
                             plex_year = plex_movie.get('year')
                             plex_key = plex_movie.get('ratingKey')
@@ -903,7 +1178,12 @@ class SundanceSync:
         else:
             logger.warning("Plex not configured, skipping collection creation")
         
-        logger.info("Sync process completed!")
+        if lineup_issues:
+            logger.warning("Sync finished with incomplete Sundance lineup data")
+        elif failed_sources:
+            logger.warning("Sync finished with IMDb refresh failures")
+        else:
+            logger.info("Sync process completed!")
 
 
 def run_sync():
@@ -918,14 +1198,6 @@ def run_sync():
 def main():
     """Main entry point"""
     logger.info("Sundance Collection Sync starting...")
-    
-    # Validate environment variables
-    required_vars = ['IMDB_LISTS']
-    missing_vars = [var for var in required_vars if not os.getenv(var)]
-    
-    if missing_vars:
-        logger.error(f"Missing required environment variables: {', '.join(missing_vars)}")
-        sys.exit(1)
     
     # Optional but recommended variables
     if not os.getenv('RADARR_URL'):

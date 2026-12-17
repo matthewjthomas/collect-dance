@@ -1,10 +1,10 @@
 # Sundance Collection Sync
 
-Docker container that automatically syncs Sundance Film Festival movies from IMDB lists to Radarr and creates organized Plex collections.
+Docker container that syncs official Sundance Film Festival lineups to Radarr and creates organized Plex collections. IMDb lists and CSV exports are also supported.
 
 ## Features
 
-- 🎬 Scrapes IMDB Sundance Film Festival lists
+- 🎬 Reads official Sundance lineup announcements without a browser
 - 💾 Stores movie data in SQLite database
 - 📥 Automatically adds movies to Radarr
 - 📚 Creates Plex collections organized by year and category (e.g., "Sundance 2026 - Documentary")
@@ -24,7 +24,7 @@ docker pull ghcr.io/YOUR_USERNAME/collect-dance:latest
 docker run -d \
   --name sundance-sync \
   -v /path/to/your/data:/data \
-  -e IMDB_LISTS="https://www.imdb.com/list/ls4152098384/" \
+  -e SUNDANCE_LINEUP_URLS="https://www.sundance.org/blogs/2026-sundance-film-festival-unveils-97-projects-selected-for-the-feature-film-and-episodic-program/" \
   -e RADARR_URL="http://radarr:7878" \
   -e RADARR_API_KEY="your_key" \
   -e PLEX_URL="http://plex:32400" \
@@ -51,8 +51,8 @@ version: '3.8'
 services:
   sundance-sync:
     environment:
-      # Required: Comma-separated IMDB list URLs
-      - IMDB_LISTS=https://www.imdb.com/list/ls4152098384/,https://www.imdb.com/list/ls123456789/
+      # Comma-separated Sundance lineup announcements
+      - SUNDANCE_LINEUP_URLS=https://www.sundance.org/blogs/2026-sundance-film-festival-unveils-97-projects-selected-for-the-feature-film-and-episodic-program/
       
       # Radarr settings
       - RADARR_URL=http://your-radarr-url:7878
@@ -86,10 +86,17 @@ docker-compose logs -f sundance-sync
 
 ### Environment Variables
 
-#### Required
+#### Movie sources and storage
 
+- **`SUNDANCE_LINEUP_URLS`**: Comma-separated official `https://www.sundance.org/blogs/.../` feature and episodic lineup announcements. The Compose examples use the 2025 and 2026 announcements. For an existing deployment, set this variable and remove the corresponding URLs from `IMDB_LISTS` to stop scraping them.
 - **`IMDB_LISTS`**: Comma-separated list of IMDB list URLs to scrape
   - Example: `https://www.imdb.com/list/ls4152098384/,https://www.imdb.com/list/ls123456789/`
+- **`IMDB_LIST_FILES`**: Comma-separated paths to IMDb title-list CSV exports, as an alternative to scraping those lists
+  - Example: `/data/Sundance 2026.csv,/data/Sundance 2025 - Documentary.csv`
+  - The filename supplies the festival year and fallback category. The CSV needs `Const`, `Title`, and `Year` columns. An optional `Category` column or `Category:` notes in `Description` supply per-title categories.
+- **`DB_PATH`**: SQLite database path (`/data/sundance.db` in Docker; `sundance.db` when running directly without this variable)
+
+Leave all source settings empty to sync only movies already in the database.
 
 #### Optional - Radarr
 
@@ -160,10 +167,12 @@ Sundance Film Festival lists typically follow this format:
 
 ## How It Works
 
-1. **Scraping**: Fetches movie data from IMDB lists
+1. **Lineup refresh**: Reads titles, festival year, and sections from Sundance. Collect Dance resolves titles to TMDb IDs through Radarr, or through the Plex movie library if Radarr is not configured. Plex-only mode can match only films already visible in Plex and can fall back to an IMDb ID if it has no TMDb ID.
 2. **Storage**: Saves movies to local SQLite database with category and year
 3. **Radarr Sync**: Adds movies to Radarr for automatic downloading
-4. **Plex Collections**: Creates collections named "Sundance YEAR - Category"
+4. **Plex Collections**: Rechecks saved movies on each run and adds them to `Sundance YEAR - Category` once the movie is visible in Plex, even if IMDb is temporarily unavailable.
+
+For Sundance announcements, a match must have an exact normalized title (including known alternate titles) and an unambiguous ID. New films must have a metadata year within one year of the festival; Legacy entries may be older. Radarr can add a confirmed TMDb movie even if it has no IMDb ID. Plex checks TMDb first, then IMDb when no comparable TMDb ID is available. Unresolved films are logged and retried on later syncs. Shorts, Special Screenings, and Episodic entries are excluded. The announcements cover the published program at the time and need not include later additions or separate shorts lineups.
 
 ### Collection Format
 
@@ -217,7 +226,8 @@ environment:
 The SQLite database (`sundance.db`) contains:
 
 ### `movies` table
-- `imdb_id`: Unique IMDB identifier
+- `tmdb_id`: Primary external identifier for new Sundance titles
+- `imdb_id`: Optional unique IMDb identifier, retained for older imports
 - `title`: Movie title
 - `year`: Release year
 - `category`: Festival category (Documentary, Premieres, etc.)
@@ -230,6 +240,10 @@ The SQLite database (`sundance.db`) contains:
 ### `collections` table
 - Festival year and category combinations
 - Plex collection IDs
+
+### `sundance_matches` table
+- Links titles and categories from official lineups to saved movies across festival years.
+- Existing IMDb-only databases migrate automatically on startup.
 
 ### `sync_log` table
 - Sync history and error tracking
@@ -251,6 +265,21 @@ The SQLite database (`sundance.db`) contains:
 - IMDB may have changed their HTML structure (check logs)
 - Some lists may be private or require authentication
 
+### IMDb returns “Let's confirm you are human”
+This is a failed list refresh. Saved titles still sync to Plex as they appear in the Plex library. If the database has no Sundance titles, the app cannot infer festival membership from a successful Radarr download alone.
+
+To restore the list data, reuse your saved database or place an IMDb title-list CSV export in the `/data` mount and set `IMDB_LIST_FILES` to its path. Clear the matching URL from `IMDB_LISTS` if you want to stop retrying it. Replace the CSV with a fresh export to refresh it later.
+
+### Recover the database from an older container
+Older builds ignored `DB_PATH` and wrote to `/app/sundance.db` inside the container. **Before replacing the old container**, stop it and copy that file into the host directory mounted at `/data`, if it doesn't already contain a database you want to keep:
+
+```bash
+docker stop sundance-sync
+docker cp sundance-sync:/app/sundance.db /path/to/your/data/sundance.db
+```
+
+Use your actual container name and host mount path. The new build reads that copy at `/data/sundance.db` by default. If the old container was already removed and no backup exists, use a CSV export or an accessible IMDb list to repopulate the database.
+
 ### Check logs
 ```bash
 docker-compose logs sundance-sync
@@ -269,7 +298,7 @@ source venv/bin/activate  # On Windows: venv\Scripts\activate
 pip install -r requirements.txt
 
 # Set environment variables
-export IMDB_LISTS="https://www.imdb.com/list/ls4152098384/"
+export SUNDANCE_LINEUP_URLS="https://www.sundance.org/blogs/2026-sundance-film-festival-unveils-97-projects-selected-for-the-feature-film-and-episodic-program/"
 export RADARR_URL="http://localhost:7878"
 export RADARR_API_KEY="your_key"
 export PLEX_URL="http://localhost:32400"
@@ -279,6 +308,8 @@ export RUN_ONCE=true  # For development, run once
 # Run
 python main.py
 ```
+
+Run tests with `python -m unittest discover -s tests`.
 
 ### Volume Mounts (Required)
 

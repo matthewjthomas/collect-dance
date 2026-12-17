@@ -5,8 +5,9 @@ services:
     build: .
     container_name: sundance-sync
     environment:
-      # Required: Comma-separated list of IMDB Sundance list URLs
-      - IMDB_LISTS=https://www.imdb.com/list/ls4152098384/
+      - SUNDANCE_LINEUP_URLS=https://www.sundance.org/blogs/2026-sundance-film-festival-unveils-97-projects-selected-for-the-feature-film-and-episodic-program/,https://www.sundance.org/blogs/2025-sundance-film-festival-reveals-93-projects-for-feature-film-and-episodic-programs/
+      # - IMDB_LISTS=  # Optional IMDb list URLs
+      # - IMDB_LIST_FILES=/data/Sundance 2026.csv  # Optional saved list exports
       
       # Radarr Configuration (optional but recommended)
       - RADARR_URL=http://radarr:7878
